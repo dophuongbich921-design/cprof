@@ -18,9 +18,9 @@ description: AI-native live Linux CPU, Python, and CUDA causal profiler (`cprof`
 | Live attach to 1 or N running PIDs | `cprof attach --pid P1,P2 --duration-ms 2000 --python-sample --out trace.cprof.db` | Supports `--pid-tree ROOT`; cleanly stops back to dormant mode |
 | Wait for rare GPU bubble / sync spike (Trigger Ring 2.0) | `cprof attach --pid P1,P2 --trigger-idle-ms 15 --pre-ms 50 --post-ms 50 --out spike.cprof.db` | Cross-process POSIX SHM freezes all peer rings simultaneously on trigger |
 | L0 executive summary (token-budgeted) | `cprof inspect trace.cprof.db --level l0 --budget-tokens 800` | Start here! Shows quality verdict, time budget, steps, top anomalies with `file:line`, top kernels |
-| Drill down into gap / graph / syncs | `cprof inspect trace.cprof.db --level l1 --gap 1` / `--graph 1` / `--syncs` | Inspects exact CUDA Graph capture nodes & exact Python stack for every sync |
+| Drill down into gap / graph / syncs / Triton / asyncio | `cprof inspect trace.cprof.db --level l1 --gap 1` / `--graph 1` / `--syncs` / `--triton` / `--async-tasks` | Exact CUDA Graph capture nodes, sync Python lines, Triton/Inductor `.py`/`.ttir`/`.ptx` paths, and `asyncio` coroutine stacks |
 | Statistical A/B diff (RSI loop) | `cprof diff before.cprof.db after.cprof.db` | Step-aligned Delta Waterfall + Bootstrap 95% CI + Mann-Whitney U + thermal/clock confounder check |
-| Custom SQL query on trace | `cprof query trace.cprof.db --sql "SELECT * FROM v_kernels LIMIT 10"` | Pre-built views: `v_kernels`, `v_syncs`, `v_graph_nodes` |
+| Custom SQL query on trace | `cprof query trace.cprof.db --sql "SELECT * FROM v_kernels LIMIT 10"` | Pre-built views: `v_kernels`, `v_syncs`, `v_graph_nodes`, `v_triton_kernels`, `v_async_tasks` |
 | Start MCP server | `cprof mcp` | Stdio JSON-RPC 2.0 server (`cprof_doctor`, `cprof_discover`, `cprof_inspect`, `cprof_diff`, `cprof_query`) |
 
 ## Recommended AI Optimization (RSI) Workflow

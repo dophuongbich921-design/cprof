@@ -13,11 +13,13 @@
     "steps",
     "time_budget",
     "top_anomalies",
+    "top_async_tasks",
     "top_gaps",
     "top_kernels",
     "top_python_hotspots",
     "top_syncs",
-    "trace_path"
+    "trace_path",
+    "triton_sources"
   ],
   "properties": {
     "budget_tokens": {
@@ -63,6 +65,12 @@
         "$ref": "#/definitions/AnomalyFinding"
       }
     },
+    "top_async_tasks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/AsyncTaskHotspot"
+      }
+    },
     "top_gaps": {
       "type": "array",
       "items": {
@@ -99,6 +107,12 @@
           "type": "null"
         }
       ]
+    },
+    "triton_sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/TritonSourceInfo"
+      }
     }
   },
   "definitions": {
@@ -136,6 +150,36 @@
         }
       }
     },
+    "AsyncTaskHotspot": {
+      "type": "object",
+      "required": [
+        "coro_stack",
+        "sample_count",
+        "share_pct",
+        "state",
+        "task_name"
+      ],
+      "properties": {
+        "coro_stack": {
+          "type": "string"
+        },
+        "sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "share_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "state": {
+          "type": "string"
+        },
+        "task_name": {
+          "type": "string"
+        }
+      }
+    },
     "GapSummary": {
       "type": "object",
       "required": [
@@ -168,6 +212,12 @@
             "string",
             "null"
           ]
+        },
+        "overlapping_async_tasks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "overlapping_python_top_frames": {
           "type": "array",
@@ -384,6 +434,16 @@
         "total_ms": {
           "type": "number",
           "format": "double"
+        },
+        "triton_source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TritonSourceInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -630,6 +690,126 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0.0
+        }
+      }
+    },
+    "TritonSourceInfo": {
+      "type": "object",
+      "required": [
+        "fused_ops",
+        "kernel_name"
+      ],
+      "properties": {
+        "arch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cache_dir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fused_ops": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "grid_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inductor_kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inductor_py_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kernel_name": {
+          "type": "string"
+        },
+        "num_load": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "num_reduction": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "num_stages": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "num_warps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "ptx_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "shared_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "source_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "triton_source_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttir_path": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     }

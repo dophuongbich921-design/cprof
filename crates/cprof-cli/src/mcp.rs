@@ -35,7 +35,9 @@ fn tools_list() -> Value {
                         "budget_tokens": { "type": "integer" },
                         "gap_rank": { "type": "integer" },
                         "graph_id": { "type": "integer" },
-                        "only_syncs": { "type": "boolean" }
+                        "only_syncs": { "type": "boolean" },
+                        "only_triton": { "type": "boolean" },
+                        "only_async": { "type": "boolean" }
                     },
                     "additionalProperties": false
                 }
@@ -56,7 +58,7 @@ fn tools_list() -> Value {
             },
             {
                 "name": "cprof_query",
-                "description": "Run a read-only SQL query against a .cprof.db trace (pre-built views: v_kernels, v_syncs, v_graph_nodes; tables: events, strings, graph_nodes, python_samples, gpu_health, triggers).",
+                "description": "Run a read-only SQL query against a .cprof.db trace (pre-built views: v_kernels, v_syncs, v_graph_nodes, v_triton_kernels, v_async_tasks; tables: events, strings, graph_nodes, python_samples, gpu_health, triggers).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["trace_path", "sql"],
@@ -99,6 +101,12 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             }
             if let Some(s) = args.get("only_syncs").and_then(|v| v.as_bool()) {
                 opts.only_syncs = s;
+            }
+            if let Some(t) = args.get("only_triton").and_then(|v| v.as_bool()) {
+                opts.only_triton = t;
+            }
+            if let Some(a) = args.get("only_async").and_then(|v| v.as_bool()) {
+                opts.only_async = a;
             }
             Ok(serde_json::to_value(inspect_trace(trace_path, &opts)?)?)
         }

@@ -105,6 +105,8 @@ pub struct CaptureSummary {
     pub graph_capture_nodes: u64,
     pub sync_events_with_stack: u64,
     pub python_samples: u64,
+    pub async_task_samples: u64,
+    pub triton_kernels_resolved: u64,
     pub trigger_fired: bool,
     pub trigger_kind: Option<String>,
     pub trigger_pid: Option<u32>,
@@ -127,6 +129,8 @@ pub struct KernelSummary {
     pub register_spill_count: u64,
     pub sample_grid: [i32; 3],
     pub sample_block: [i32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triton_source: Option<TritonSourceInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -141,6 +145,8 @@ pub struct GapSummary {
     pub following_event: Option<String>,
     pub overlapping_syncs: Vec<SyncFinding>,
     pub overlapping_python_top_frames: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapping_async_tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -225,6 +231,8 @@ pub struct InspectReport {
     pub graphs: Vec<GraphSummary>,
     pub top_gaps: Vec<GapSummary>,
     pub top_python_hotspots: Vec<PythonHotspot>,
+    pub top_async_tasks: Vec<AsyncTaskHotspot>,
+    pub triton_sources: Vec<TritonSourceInfo>,
     pub register_spill_kernels: Vec<String>,
     pub trigger_info: Option<TriggerSummary>,
 }
@@ -303,4 +311,34 @@ pub struct QueryReport {
     pub rows: Vec<Vec<serde_json::Value>>,
     pub row_count: usize,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TritonSourceInfo {
+    pub kernel_name: String,
+    pub source_file: Option<String>,
+    pub source_line: Option<u32>,
+    pub cache_dir: Option<String>,
+    pub ttir_path: Option<String>,
+    pub ptx_path: Option<String>,
+    pub triton_source_path: Option<String>,
+    pub inductor_py_path: Option<String>,
+    pub inductor_kind: Option<String>,
+    pub fused_ops: Vec<String>,
+    pub num_warps: Option<u32>,
+    pub num_stages: Option<u32>,
+    pub shared_bytes: Option<u64>,
+    pub arch: Option<String>,
+    pub num_load: Option<u32>,
+    pub num_reduction: Option<u32>,
+    pub grid_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AsyncTaskHotspot {
+    pub task_name: String,
+    pub state: String,
+    pub coro_stack: String,
+    pub sample_count: u64,
+    pub share_pct: f64,
 }

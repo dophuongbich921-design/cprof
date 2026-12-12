@@ -1,26 +1,59 @@
-//! External non-pausing CPython 3.12 stack & GIL sampler via `process_vm_readv` + `/proc`.
+//! External non-pausing CPython 3.12 stack, GIL, AND `asyncio` coroutine stack sampler
+//! via `process_vm_readv` + `/proc`.
+//!
 //! Zero target pause, zero `-X perf`, zero root/sudo required for descendant processes.
+//! Illuminates vLLM / SGLang / FastAPI / ZMQ event-loop schedulers by walking
+//! `_asyncio._current_tasks`, `_asyncio._scheduled_tasks` (WeakSet), and
+//! `_asyncio._eager_tasks` directly from process memory.
 
 use crate::procfs::monotonic_ns;
-use cprof_store::StoredPythonSample;
+use cprof_store::{StoredAsyncSample, StoredPythonSample};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 
 // Verified CPython 3.12.0 x86_64 offsets (from runtime header probe)
 const PYRUNTIME_INTERP_HEAD: usize = 40;
 const INTERP_THREADS_HEAD: usize = 72;
+const INTERP_MODULES: usize = 944;
 const INTERP_GIL_LAST_HOLDER: usize = 1048;
+
 const TSTATE_NEXT: usize = 8;
 const TSTATE_CFRAME: usize = 56;
 const TSTATE_NATIVE_TID: usize = 144;
 const CFRAME_CURRENT_FRAME: usize = 0;
+
 const FRAME_CODE: usize = 0;
 const FRAME_PREVIOUS: usize = 8;
+const FRAME_STACKTOP: usize = 64;
 const FRAME_OWNER: usize = 70;
+const FRAME_LOCALSPLUS: usize = 72;
+
 const CODE_FIRSTLINENO: usize = 68;
 const CODE_FILENAME: usize = 112;
 const CODE_NAME: usize = 120;
 const CODE_QUALNAME: usize = 128;
+
+const PYOBJ_OB_TYPE: usize = 8;
+const PYTYPE_TP_NAME: usize = 24;
+const PYMOD_MD_DICT: usize = 16;
+
+const PYDICT_MA_KEYS: usize = 32;
+const PYDICT_MA_VALUES: usize = 40;
+const DICTKEYS_LOG2_INDEX_BYTES: usize = 9;
+const DICTKEYS_KIND: usize = 10;
+const DICTKEYS_NENTRIES: usize = 24;
+const DICTKEYS_INDICES: usize = 32;
+
+const PYSET_MASK: usize = 32;
+const PYSET_TABLE: usize = 40;
+const PYWEAKREF_OBJECT: usize = 16;
+
+// Verified CPython 3.12 `_asyncio.Task` (`TaskObj`) & `PyCoroObject` offsets
+const TASK_FUT_WAITER: usize = 128;
+const TASK_CORO: usize = 136;
+const TASK_NAME: usize = 144;
+const GEN_GI_IFRAME: usize = 72;
 
 fn vm_read(pid: u32, remote_addr: usize, buf: &mut [u8]) -> bool {
     if remote_addr < 0x10000 || remote_addr >= 0x0000_8000_0000_0000 {
@@ -65,6 +98,21 @@ fn read_u32(pid: u32, addr: usize) -> Option<u32> {
     }
 }
 
+fn read_cstr(pid: u32, addr: usize, max_len: usize) -> Option<String> {
+    let mut buf = vec![0u8; max_len];
+    if !vm_read(pid, addr, &mut buf) {
+        return None;
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Some(String::from_utf8_lossy(&buf[..nul]).into_owned())
+}
+
+fn read_type_name(pid: u32, obj_addr: usize) -> Option<String> {
+    let tp = read_u64(pid, obj_addr + PYOBJ_OB_TYPE)? as usize;
+    let name_ptr = read_u64(pid, tp + PYTYPE_TP_NAME)? as usize;
+    read_cstr(pid, name_ptr, 64)
+}
+
 fn read_py_unicode(pid: u32, obj_addr: usize) -> Option<String> {
     let mut hdr = [0u8; 56];
     if !vm_read(pid, obj_addr, &mut hdr) {
@@ -89,6 +137,190 @@ fn read_py_unicode(pid: u32, obj_addr: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&data).into_owned())
 }
 
+fn read_code_frame_label(pid: u32, f_code: usize) -> Option<String> {
+    let fn_ptr = read_u64(pid, f_code + CODE_FILENAME)? as usize;
+    let qn_ptr = read_u64(pid, f_code + CODE_QUALNAME)
+        .filter(|&p| p != 0)
+        .or_else(|| read_u64(pid, f_code + CODE_NAME))? as usize;
+    let line = read_i32(pid, f_code + CODE_FIRSTLINENO)?;
+    let fname = read_py_unicode(pid, fn_ptr)?;
+    let qname = read_py_unicode(pid, qn_ptr)?;
+    Some(format!("{}:{}:{}", short_path(&fname), line, qname))
+}
+
+/// Read all (key_ptr, val_ptr) pairs from a CPython 3.12 combined PyDictObject.
+fn read_dict_entries(pid: u32, dict_addr: usize, limit: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let Some(ma_keys) = read_u64(pid, dict_addr + PYDICT_MA_KEYS) else {
+        return out;
+    };
+    let ma_values = read_u64(pid, dict_addr + PYDICT_MA_VALUES).unwrap_or(0);
+    if ma_keys == 0 || ma_values != 0 {
+        return out;
+    }
+    let mut kbuf = [0u8; 32];
+    if !vm_read(pid, ma_keys as usize, &mut kbuf) {
+        return out;
+    }
+    let log2_idx_bytes = kbuf[DICTKEYS_LOG2_INDEX_BYTES] as usize;
+    let kind = kbuf[DICTKEYS_KIND];
+    let nentries = i64::from_ne_bytes(kbuf[DICTKEYS_NENTRIES..DICTKEYS_NENTRIES + 8].try_into().unwrap());
+    if nentries <= 0 || log2_idx_bytes > 20 {
+        return out;
+    }
+    let count = (nentries as usize).min(limit);
+    let entries_base = (ma_keys as usize) + DICTKEYS_INDICES + (1usize << log2_idx_bytes);
+
+    if kind == 1 {
+        // DICT_KEYS_UNICODE: PyDictUnicodeEntry { me_key, me_value } = 16 bytes
+        let mut raw = vec![0u8; count * 16];
+        if !vm_read(pid, entries_base, &mut raw) {
+            return out;
+        }
+        for c in raw.chunks_exact(16) {
+            let k = u64::from_ne_bytes(c[0..8].try_into().unwrap()) as usize;
+            let v = u64::from_ne_bytes(c[8..16].try_into().unwrap()) as usize;
+            if k != 0 && v != 0 {
+                out.push((k, v));
+            }
+        }
+    } else if kind == 0 {
+        // DICT_KEYS_GENERAL: PyDictKeyEntry { me_hash, me_key, me_value } = 24 bytes
+        let mut raw = vec![0u8; count * 24];
+        if !vm_read(pid, entries_base, &mut raw) {
+            return out;
+        }
+        for c in raw.chunks_exact(24) {
+            let k = u64::from_ne_bytes(c[8..16].try_into().unwrap()) as usize;
+            let v = u64::from_ne_bytes(c[16..24].try_into().unwrap()) as usize;
+            if k != 0 && v != 0 {
+                out.push((k, v));
+            }
+        }
+    }
+    out
+}
+
+fn dict_lookup_str(pid: u32, dict_addr: usize, target_key: &str) -> Option<usize> {
+    for (k, v) in read_dict_entries(pid, dict_addr, 4096) {
+        if let Some(s) = read_py_unicode(pid, k) {
+            if s == target_key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Extract non-empty keys from a CPython 3.12 PySetObject.
+fn read_set_items(pid: u32, set_addr: usize, limit: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(mask) = read_u64(pid, set_addr + PYSET_MASK) else {
+        return out;
+    };
+    let Some(table) = read_u64(pid, set_addr + PYSET_TABLE) else {
+        return out;
+    };
+    if table == 0 || mask > 65535 {
+        return out;
+    }
+    let slots = ((mask + 1) as usize).min(limit);
+    let mut raw = vec![0u8; slots * 16];
+    if !vm_read(pid, table as usize, &mut raw) {
+        return out;
+    }
+    for c in raw.chunks_exact(16) {
+        let key = u64::from_ne_bytes(c[0..8].try_into().unwrap()) as usize;
+        let hash = i64::from_ne_bytes(c[8..16].try_into().unwrap());
+        // Dummy tombstones in CPython sets have hash == -1
+        if key != 0 && hash != -1 {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// Dereference a WeakSet (`_weakrefset.WeakSet`) to its internal `set` of weakrefs.
+fn read_weakset_objects(pid: u32, weakset_addr: usize) -> Vec<usize> {
+    let mut objs = Vec::new();
+    // CPython 3.12 managed dict pointer sits at `obj - 24`
+    let Some(managed_ptr) = read_u64(pid, weakset_addr.saturating_sub(24)) else {
+        return objs;
+    };
+    // CPython 3.12 PyDictOrValues tagged pointer at obj - 24:
+    //   bit 0 == 1 => PyDictValues* is (managed_ptr + 1)
+    //   bit 0 == 0 => PyDictObject* is managed_ptr
+    let set_addr = if (managed_ptr & 1) == 1 {
+        let values_ptr = (managed_ptr.wrapping_add(1)) as usize;
+        let mut found = None;
+        for i in 0..8 {
+            if let Some(cand) = read_u64(pid, values_ptr + i * 8) {
+                if read_type_name(pid, cand as usize).as_deref() == Some("set") {
+                    found = Some(cand as usize);
+                    break;
+                }
+            }
+        }
+        found
+    } else if read_type_name(pid, managed_ptr as usize).as_deref() == Some("dict") {
+        dict_lookup_str(pid, managed_ptr as usize, "data")
+    } else {
+        None
+    };
+
+    let Some(set_ptr) = set_addr else {
+        return objs;
+    };
+
+    for item in read_set_items(pid, set_ptr, 2048) {
+        let tp = read_type_name(pid, item).unwrap_or_default();
+        if tp.contains("weakref") || tp.contains("ReferenceType") {
+            if let Some(target) = read_u64(pid, item + PYWEAKREF_OBJECT) {
+                if target != 0 {
+                    objs.push(target as usize);
+                }
+            }
+        } else {
+            objs.push(item);
+        }
+    }
+    objs
+}
+
+/// Walk a CPython 3.12 `PyCoroObject` await chain (`coro -> cr_await -> ...`).
+fn walk_coroutine_chain(pid: u32, start_coro: usize) -> Vec<String> {
+    let mut frames = Vec::new();
+    let mut cur = start_coro;
+    let mut visited = HashSet::new();
+
+    for _ in 0..24 {
+        if cur == 0 || !visited.insert(cur) {
+            break;
+        }
+        let tp = read_type_name(pid, cur).unwrap_or_default();
+        if tp != "coroutine" && tp != "generator" && tp != "async_generator" {
+            break;
+        }
+        let iframe = cur + GEN_GI_IFRAME;
+        let Some(f_code) = read_u64(pid, iframe + FRAME_CODE) else {
+            break;
+        };
+        if let Some(label) = read_code_frame_label(pid, f_code as usize) {
+            frames.push(label);
+        }
+        let stacktop = read_i32(pid, iframe + FRAME_STACKTOP).unwrap_or(0);
+        if stacktop <= 0 || stacktop > 64 {
+            break;
+        }
+        let top_slot = iframe + FRAME_LOCALSPLUS + ((stacktop as usize - 1) * 8);
+        let Some(next_obj) = read_u64(pid, top_slot) else {
+            break;
+        };
+        cur = next_obj as usize;
+    }
+    frames
+}
+
 /// Minimal ELF64 parser to resolve `_PyRuntime` virtual address in python binary or libpython.
 fn find_elf_symbol_vaddr(path: &str, sym_name: &str) -> Option<(u64, u64)> {
     let mut f = fs::File::open(path).ok()?;
@@ -105,10 +337,8 @@ fn find_elf_symbol_vaddr(path: &str, sym_name: &str) -> Option<(u64, u64)> {
     let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().ok()?) as u64;
     let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().ok()?) as u64;
 
-    // Find lowest PT_LOAD p_vaddr - p_offset for PIE/shared base calculation
     let mut load_bias = 0u64;
     if e_type == 3 {
-        // ET_DYN (PIE or shared lib)
         for i in 0..e_phnum {
             let mut ph = [0u8; 56];
             f.seek(SeekFrom::Start(e_phoff + i * e_phentsize)).ok()?;
@@ -137,7 +367,6 @@ fn find_elf_symbol_vaddr(path: &str, sym_name: &str) -> Option<(u64, u64)> {
     for sh in &shdrs {
         let sh_type = u32::from_le_bytes(sh[4..8].try_into().ok()?);
         if sh_type != 2 && sh_type != 11 {
-            // SHT_SYMTAB (2) or SHT_DYNSYM (11)
             continue;
         }
         let sh_offset = u64::from_le_bytes(sh[24..32].try_into().ok()?);
@@ -176,7 +405,7 @@ fn find_elf_symbol_vaddr(path: &str, sym_name: &str) -> Option<(u64, u64)> {
 
 pub fn resolve_pyruntime_addr(pid: u32) -> Option<usize> {
     let maps = fs::read_to_string(format!("/proc/{}/maps", pid)).ok()?;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for line in maps.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 6 {
@@ -239,25 +468,35 @@ fn short_path(p: &str) -> &str {
 pub struct ExternalPythonSampler {
     pid: u32,
     pyruntime_addr: usize,
+    cached_asyncio_dict: std::cell::Cell<usize>,
 }
+
+unsafe impl Send for ExternalPythonSampler {}
 
 impl ExternalPythonSampler {
     pub fn attach(pid: u32) -> Option<Self> {
         let pyruntime_addr = resolve_pyruntime_addr(pid)?;
-        Some(Self { pid, pyruntime_addr })
+        Some(Self {
+            pid,
+            pyruntime_addr,
+            cached_asyncio_dict: std::cell::Cell::new(0),
+        })
     }
 
-    pub fn sample_once(&self) -> (Vec<StoredPythonSample>, u64) {
+    pub fn sample_once(&self) -> (Vec<StoredPythonSample>, Vec<StoredAsyncSample>, u64) {
         let mut out = Vec::new();
+        let mut async_out = Vec::new();
         let mut lost = 0u64;
         let ts = monotonic_ns();
 
         let Some(interp) = read_u64(self.pid, self.pyruntime_addr + PYRUNTIME_INTERP_HEAD) else {
-            return (out, 1);
+            return (out, async_out, 1);
         };
         if interp == 0 {
-            return (out, 0);
+            return (out, async_out, 0);
         }
+
+        // 1. OS Thread CPython stacks + GIL holder
         let gil_holder = read_u64(self.pid, interp as usize + INTERP_GIL_LAST_HOLDER).unwrap_or(0);
         let mut tstate = read_u64(self.pid, interp as usize + INTERP_THREADS_HEAD).unwrap_or(0);
 
@@ -286,18 +525,8 @@ impl ExternalPythonSampler {
                 let prev = u64::from_ne_bytes(fbuf[FRAME_PREVIOUS..FRAME_PREVIOUS + 8].try_into().unwrap());
                 let owner = fbuf[FRAME_OWNER] as i8;
                 if owner != 3 && f_code != 0 {
-                    if let (Some(fn_ptr), Some(qn_ptr), Some(line)) = (
-                        read_u64(self.pid, f_code as usize + CODE_FILENAME),
-                        read_u64(self.pid, f_code as usize + CODE_QUALNAME)
-                            .or_else(|| read_u64(self.pid, f_code as usize + CODE_NAME)),
-                        read_i32(self.pid, f_code as usize + CODE_FIRSTLINENO),
-                    ) {
-                        if let (Some(fname), Some(qname)) = (
-                            read_py_unicode(self.pid, fn_ptr as usize),
-                            read_py_unicode(self.pid, qn_ptr as usize),
-                        ) {
-                            frames.push(format!("{}:{}:{}", short_path(&fname), line, qname));
-                        }
+                    if let Some(label) = read_code_frame_label(self.pid, f_code as usize) {
+                        frames.push(label);
                     }
                 }
                 frame = prev;
@@ -321,6 +550,95 @@ impl ExternalPythonSampler {
             tstate = read_u64(self.pid, tstate as usize + TSTATE_NEXT).unwrap_or(0);
         }
 
-        (out, lost)
+        // 2. External non-pausing `asyncio` Task coroutine stacks!
+        self.sample_asyncio_tasks(interp as usize, ts, &mut async_out);
+
+        (out, async_out, lost)
+    }
+
+    fn resolve_asyncio_mod_dict(&self, interp: usize) -> Option<usize> {
+        let cached = self.cached_asyncio_dict.get();
+        if cached != 0 {
+            return Some(cached);
+        }
+        let sys_modules = read_u64(self.pid, interp + INTERP_MODULES)? as usize;
+        let mod_ptr = dict_lookup_str(self.pid, sys_modules, "_asyncio")?;
+        let md_dict = read_u64(self.pid, mod_ptr + PYMOD_MD_DICT)? as usize;
+        if md_dict != 0 {
+            self.cached_asyncio_dict.set(md_dict);
+            Some(md_dict)
+        } else {
+            None
+        }
+    }
+
+    fn sample_asyncio_tasks(&self, interp: usize, ts: u64, out: &mut Vec<StoredAsyncSample>) {
+        let Some(mod_dict) = self.resolve_asyncio_mod_dict(interp) else {
+            return;
+        };
+
+        // Currently running tasks per event loop (`_asyncio._current_tasks`)
+        let mut running_tasks = HashSet::new();
+        if let Some(cur_dict) = dict_lookup_str(self.pid, mod_dict, "_current_tasks") {
+            for (_loop_ptr, task_ptr) in read_dict_entries(self.pid, cur_dict, 64) {
+                running_tasks.insert(task_ptr);
+            }
+        }
+
+        // All scheduled tasks (`_asyncio._scheduled_tasks`, WeakSet) + eager tasks (`_eager_tasks`, set)
+        let mut candidate_tasks: Vec<usize> = Vec::new();
+        let mut seen_tasks = HashSet::new();
+        for &t in &running_tasks {
+            if seen_tasks.insert(t) {
+                candidate_tasks.push(t);
+            }
+        }
+        if let Some(ws_ptr) = dict_lookup_str(self.pid, mod_dict, "_scheduled_tasks") {
+            for t in read_weakset_objects(self.pid, ws_ptr) {
+                if seen_tasks.insert(t) {
+                    candidate_tasks.push(t);
+                }
+            }
+        }
+        if let Some(eager_set) = dict_lookup_str(self.pid, mod_dict, "_eager_tasks") {
+            for t in read_set_items(self.pid, eager_set, 512) {
+                if seen_tasks.insert(t) {
+                    candidate_tasks.push(t);
+                }
+            }
+        }
+
+        for task_ptr in candidate_tasks.into_iter().take(64) {
+            let tp = read_type_name(self.pid, task_ptr).unwrap_or_default();
+            if !tp.contains("Task") {
+                continue;
+            }
+            let coro_ptr = read_u64(self.pid, task_ptr + TASK_CORO).unwrap_or(0) as usize;
+            if coro_ptr == 0 {
+                continue;
+            }
+            let frames = walk_coroutine_chain(self.pid, coro_ptr);
+            if frames.is_empty() {
+                continue;
+            }
+            let name_ptr = read_u64(self.pid, task_ptr + TASK_NAME).unwrap_or(0) as usize;
+            let task_name = read_py_unicode(self.pid, name_ptr)
+                .unwrap_or_else(|| format!("task@0x{:x}", task_ptr));
+            let waiter = read_u64(self.pid, task_ptr + TASK_FUT_WAITER).unwrap_or(0);
+            let state = if running_tasks.contains(&task_ptr) {
+                "running"
+            } else if waiter != 0 {
+                "awaiting"
+            } else {
+                "scheduled"
+            };
+            out.push(StoredAsyncSample {
+                timestamp_ns: ts,
+                pid: self.pid,
+                task_name,
+                state: state.to_string(),
+                coro_stack: frames.join(" -> "),
+            });
+        }
     }
 }

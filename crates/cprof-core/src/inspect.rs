@@ -1,5 +1,6 @@
 use anyhow::Result;
 use cprof_protocol::*;
+use crate::triton::{default_inductor_cache_dirs, default_triton_cache_dirs, resolve_triton_kernels};
 use cprof_store::*;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
@@ -13,6 +14,8 @@ pub struct InspectOptions {
     pub gap_rank: Option<usize>,
     pub graph_id: Option<u32>,
     pub only_syncs: bool,
+    pub only_triton: bool,
+    pub only_async: bool,
 }
 
 impl Default for InspectOptions {
@@ -24,6 +27,8 @@ impl Default for InspectOptions {
             gap_rank: None,
             graph_id: None,
             only_syncs: false,
+            only_triton: false,
+            only_async: false,
         }
     }
 }
@@ -216,6 +221,8 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
     let events = store.load_events()?;
     let graph_nodes = store.load_graph_nodes()?;
     let py_samples = store.load_python_samples()?;
+    let async_samples = store.load_async_samples()?;
+    let mut triton_map = store.load_triton_sources()?;
     let trigger = store.load_trigger()?;
     let comm_re = Regex::new(&opts.comm_regex).unwrap_or_else(|_| Regex::new(DEFAULT_COMM_REGEX).unwrap());
 
@@ -429,6 +436,21 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         },
     };
 
+    // Resolve any Triton/Inductor kernels not already cached in DB
+    let missing_names: Vec<String> = kernel_map
+        .values()
+        .map(|a| a.raw.clone())
+        .filter(|r| !triton_map.contains_key(r))
+        .collect();
+    if !missing_names.is_empty() {
+        let freshly = resolve_triton_kernels(
+            &missing_names,
+            &default_triton_cache_dirs(),
+            &default_inductor_cache_dirs(),
+        );
+        triton_map.extend(freshly);
+    }
+
     // Build top kernels
     let mut kernels: Vec<KernelSummary> = kernel_map
         .into_iter()
@@ -442,10 +464,12 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             } else {
                 0.0
             };
+            let tsrc = triton_map.get(&agg.raw).cloned();
+            let category = if tsrc.is_some() { "triton".to_string() } else { agg.category };
             KernelSummary {
                 name,
                 raw_name: agg.raw,
-                category: agg.category,
+                category,
                 count,
                 total_ms: round3(total_ms),
                 p50_us: round2(percentile_f64(&agg.durs_us, 50.0)),
@@ -457,6 +481,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
                 register_spill_count: agg.spill_count,
                 sample_grid: agg.grid,
                 sample_block: agg.block,
+                triton_source: tsrc,
             }
         })
         .collect();
@@ -619,6 +644,15 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             }
             let mut py_vec: Vec<(String, u64)> = py_counts.into_iter().collect();
             py_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut async_counts: HashMap<String, u64> = HashMap::new();
+            for asum in &async_samples {
+                if asum.timestamp_ns >= s && asum.timestamp_ns <= e {
+                    let label = format!("Task({})[{}]: {}", asum.task_name, asum.state, asum.coro_stack);
+                    *async_counts.entry(label).or_insert(0) += 1;
+                }
+            }
+            let mut async_vec: Vec<(String, u64)> = async_counts.into_iter().collect();
+            async_vec.sort_by(|a, b| b.1.cmp(&a.1));
             GapSummary {
                 rank: i + 1,
                 pid,
@@ -630,6 +664,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
                 following_event: Some(next),
                 overlapping_syncs: ov_syncs.into_iter().take(5).collect(),
                 overlapping_python_top_frames: py_vec.into_iter().take(5).map(|(f, _)| f).collect(),
+                overlapping_async_tasks: async_vec.into_iter().take(5).map(|(f, _)| f).collect(),
             }
         })
         .collect();
@@ -659,6 +694,28 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         .collect();
     top_python_hotspots.sort_by(|a, b| b.sample_count.cmp(&a.sample_count));
 
+    let mut async_agg: HashMap<(String, String, String), u64> = HashMap::new();
+    for a in &async_samples {
+        *async_agg
+            .entry((a.task_name.clone(), a.state.clone(), a.coro_stack.clone()))
+            .or_insert(0) += 1;
+    }
+    let total_async = async_samples.len().max(1) as f64;
+    let mut top_async_tasks: Vec<AsyncTaskHotspot> = async_agg
+        .into_iter()
+        .map(|((task_name, state, coro_stack), cnt)| AsyncTaskHotspot {
+            task_name,
+            state,
+            coro_stack,
+            sample_count: cnt,
+            share_pct: round2((cnt as f64 / total_async) * 100.0),
+        })
+        .collect();
+    top_async_tasks.sort_by(|a, b| b.sample_count.cmp(&a.sample_count));
+
+    let mut triton_sources: Vec<TritonSourceInfo> = triton_map.into_values().collect();
+    triton_sources.sort_by(|a, b| a.kernel_name.cmp(&b.kernel_name));
+
     // Automatic Step detection
     let (steps, _) = detect_steps(&events, &strings);
 
@@ -685,6 +742,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
                 .overlapping_syncs
                 .first()
                 .and_then(|s| s.python_stack.clone())
+                .or_else(|| top_gap.overlapping_async_tasks.first().cloned())
                 .or_else(|| top_gap.overlapping_python_top_frames.first().cloned());
             anomalies.push(AnomalyFinding {
                 severity: "high".to_string(),
@@ -735,11 +793,25 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         top_gaps.clear();
         graphs.clear();
         syncs.truncate(50);
+    } else if opts.only_triton {
+        kernels.retain(|k| k.triton_source.is_some() || k.category == "triton");
+        top_gaps.clear();
+        syncs.clear();
+        graphs.clear();
+        top_python_hotspots.clear();
+        top_async_tasks.clear();
+    } else if opts.only_async {
+        kernels.clear();
+        top_gaps.truncate(5);
+        syncs.clear();
+        graphs.clear();
+        top_async_tasks.truncate(50);
     } else {
         kernels.truncate(k_lim);
         top_gaps.truncate(g_lim);
         syncs.truncate(s_lim);
         top_python_hotspots.truncate(p_lim);
+        top_async_tasks.truncate(p_lim);
     }
     if opts.level == "l0" {
         for k in &mut kernels {
@@ -793,6 +865,8 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         graphs,
         top_gaps,
         top_python_hotspots,
+        top_async_tasks,
+        triton_sources,
         register_spill_kernels,
         trigger_info,
     };

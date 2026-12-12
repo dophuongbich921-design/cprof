@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use cprof_protocol::{QueryReport, SCHEMA_VERSION};
+use cprof_protocol::{QueryReport, TritonSourceInfo, SCHEMA_VERSION};
 use rusqlite::{params, types::ValueRef, Connection};
 use std::collections::HashMap;
 use std::path::Path;
@@ -71,6 +71,16 @@ pub struct StoredPythonSample {
     pub gil_held: bool,
     pub blocked_syscall: Option<String>,
     pub stack: String,
+}
+
+
+#[derive(Debug, Clone)]
+pub struct StoredAsyncSample {
+    pub timestamp_ns: u64,
+    pub pid: u32,
+    pub task_name: String,
+    pub state: String,
+    pub coro_stack: String,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +218,36 @@ impl TraceStore {
                  throttle_reasons TEXT NOT NULL
              );
 
+
+             CREATE TABLE async_samples (
+                 timestamp_ns INTEGER NOT NULL,
+                 pid INTEGER NOT NULL,
+                 task_name TEXT NOT NULL,
+                 state TEXT NOT NULL,
+                 coro_stack TEXT NOT NULL
+             );
+             CREATE INDEX idx_async_time ON async_samples(timestamp_ns, pid);
+
+             CREATE TABLE triton_sources (
+                 kernel_name TEXT PRIMARY KEY,
+                 source_file TEXT,
+                 source_line INTEGER,
+                 cache_dir TEXT,
+                 ttir_path TEXT,
+                 ptx_path TEXT,
+                 triton_source_path TEXT,
+                 inductor_py_path TEXT,
+                 inductor_kind TEXT,
+                 fused_ops_json TEXT NOT NULL,
+                 num_warps INTEGER,
+                 num_stages INTEGER,
+                 shared_bytes INTEGER,
+                 arch TEXT,
+                 num_load INTEGER,
+                 num_reduction INTEGER,
+                 grid_type TEXT
+             );
+
              CREATE TABLE triggers (
                  fired INTEGER NOT NULL,
                  kind TEXT NOT NULL,
@@ -267,6 +307,30 @@ impl TraceStore {
              FROM graph_nodes g
              LEFT JOIN strings sn ON g.pid = sn.pid AND g.name_id = sn.id
              LEFT JOIN strings st ON g.pid = st.pid AND g.stack_id = st.id;
+
+             CREATE VIEW v_async_tasks AS
+             SELECT timestamp_ns, pid, task_name, state, coro_stack
+             FROM async_samples;
+
+             CREATE VIEW v_triton_kernels AS
+             SELECT
+                 k.pid,
+                 k.device_id,
+                 k.kernel_name,
+                 k.duration_us,
+                 k.registers_per_thread,
+                 k.shared_mem_bytes,
+                 k.register_spill,
+                 t.source_file,
+                 t.source_line,
+                 t.inductor_kind,
+                 t.num_warps,
+                 t.num_stages,
+                 t.ptx_path,
+                 t.inductor_py_path
+             FROM v_kernels k
+             INNER JOIN triton_sources t ON k.raw_name = t.kernel_name;
+
             ",
         )?;
         Ok(Self { conn })
@@ -417,6 +481,127 @@ impl TraceStore {
         }
         tx.commit()?;
         Ok(())
+    }
+
+
+    pub fn insert_async_samples(&mut self, samples: &[StoredAsyncSample]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO async_samples(timestamp_ns, pid, task_name, state, coro_stack)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for s in samples {
+                stmt.execute(params![
+                    s.timestamp_ns as i64,
+                    s.pid as i64,
+                    &s.task_name,
+                    &s.state,
+                    &s.coro_stack,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn insert_triton_sources(&mut self, sources: &[TritonSourceInfo]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO triton_sources(
+                    kernel_name, source_file, source_line, cache_dir, ttir_path, ptx_path,
+                    triton_source_path, inductor_py_path, inductor_kind, fused_ops_json,
+                    num_warps, num_stages, shared_bytes, arch, num_load, num_reduction, grid_type
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            )?;
+            for t in sources {
+                let ops_json = serde_json::to_string(&t.fused_ops).unwrap_or_else(|_| "[]".to_string());
+                stmt.execute(params![
+                    &t.kernel_name,
+                    t.source_file.as_deref(),
+                    t.source_line.map(|v| v as i64),
+                    t.cache_dir.as_deref(),
+                    t.ttir_path.as_deref(),
+                    t.ptx_path.as_deref(),
+                    t.triton_source_path.as_deref(),
+                    t.inductor_py_path.as_deref(),
+                    t.inductor_kind.as_deref(),
+                    ops_json,
+                    t.num_warps.map(|v| v as i64),
+                    t.num_stages.map(|v| v as i64),
+                    t.shared_bytes.map(|v| v as i64),
+                    t.arch.as_deref(),
+                    t.num_load.map(|v| v as i64),
+                    t.num_reduction.map(|v| v as i64),
+                    t.grid_type.as_deref(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_async_samples(&self) -> Result<Vec<StoredAsyncSample>> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT timestamp_ns, pid, task_name, state, coro_stack FROM async_samples ORDER BY timestamp_ns ASC",
+        ) else {
+            return Ok(Vec::new());
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(StoredAsyncSample {
+                timestamp_ns: r.get::<_, i64>(0)? as u64,
+                pid: r.get::<_, i64>(1)? as u32,
+                task_name: r.get(2)?,
+                state: r.get(3)?,
+                coro_stack: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_triton_sources(&self) -> Result<HashMap<String, TritonSourceInfo>> {
+        let mut map = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT kernel_name, source_file, source_line, cache_dir, ttir_path, ptx_path,
+                    triton_source_path, inductor_py_path, inductor_kind, fused_ops_json,
+                    num_warps, num_stages, shared_bytes, arch, num_load, num_reduction, grid_type
+             FROM triton_sources",
+        ) else {
+            return Ok(map);
+        };
+        let rows = stmt.query_map([], |r| {
+            let ops_json: String = r.get(9)?;
+            let fused_ops: Vec<String> = serde_json::from_str(&ops_json).unwrap_or_default();
+            Ok(TritonSourceInfo {
+                kernel_name: r.get(0)?,
+                source_file: r.get(1)?,
+                source_line: r.get::<_, Option<i64>>(2)?.map(|v| v as u32),
+                cache_dir: r.get(3)?,
+                ttir_path: r.get(4)?,
+                ptx_path: r.get(5)?,
+                triton_source_path: r.get(6)?,
+                inductor_py_path: r.get(7)?,
+                inductor_kind: r.get(8)?,
+                fused_ops,
+                num_warps: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+                num_stages: r.get::<_, Option<i64>>(11)?.map(|v| v as u32),
+                shared_bytes: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+                arch: r.get(13)?,
+                num_load: r.get::<_, Option<i64>>(14)?.map(|v| v as u32),
+                num_reduction: r.get::<_, Option<i64>>(15)?.map(|v| v as u32),
+                grid_type: r.get(16)?,
+            })
+        })?;
+        for row in rows {
+            let info = row?;
+            map.insert(info.kernel_name.clone(), info);
+        }
+        Ok(map)
     }
 
     pub fn insert_gpu_health(&mut self, samples: &[StoredGpuHealth]) -> Result<()> {

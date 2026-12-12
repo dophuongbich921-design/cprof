@@ -3,6 +3,7 @@
   "title": "CaptureSummary",
   "type": "object",
   "required": [
+    "async_task_samples",
     "duration_ms",
     "graph_capture_nodes",
     "max_symbol_len",
@@ -16,10 +17,16 @@
     "total_events",
     "trace_path",
     "trigger_fired",
+    "triton_kernels_resolved",
     "truncated_symbols",
     "unique_strings"
   ],
   "properties": {
+    "async_task_samples": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "duration_ms": {
       "type": "number",
       "format": "double"
@@ -87,6 +94,11 @@
         "null"
       ],
       "format": "uint32",
+      "minimum": 0.0
+    },
+    "triton_kernels_resolved": {
+      "type": "integer",
+      "format": "uint64",
       "minimum": 0.0
     },
     "truncated_symbols": {

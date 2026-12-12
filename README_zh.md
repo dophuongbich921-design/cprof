@@ -13,7 +13,9 @@
 3. **事件驱动精准抓栈（告别 999Hz 定时采样猜栈）**：在 `cudaStreamSynchronize` / `cudaDeviceSynchronize` / 同步 `cudaMemcpy` 回调触发瞬间，无锁无 GIL 读取当前线程 CPython 帧栈，100% 精准定位引发隐式同步的 `file:line:func`。
 4. **Trigger Ring 2.0 + 跨进程 POSIX SHM 联合触发**：支持多 GPU / 多进程（如 Rank 0..N + Scheduler）协同监听，任意一处触发 GPU 气泡或同步卡顿，微秒级通过共享内存广播同时冻结所有进程的 `±pre/post-ms` 上下文并写入同一份 `.cprof.db`。
 5. **一等公民统计级 `cprof diff`**：自动识别 Step / CUDA Graph Replay 周期，输出 **Delta Waterfall 耗时拆解**（Compute / Comm / Memcpy / Host Gap / Overlap）、**Bootstrap 95% 置信区间**、**Mann-Whitney U 显著性检验**，并结合 NVML 检测降频/温控干扰（`CONFOUNDED`）。
-6. **嵌入式 SQLite（`.cprof.db`）+ 渐进式 `inspect` + 内置 `cprof mcp`**：预建 `v_kernels`、`v_syncs`、`v_graph_nodes` 语义视图，支持按 Token 预算 L0→L1→L2 钻取与直接 SQL 查询，不再让 AI 现写脚本扫几十 MB 的 JSONL。
+6. **Triton / TorchInductor 源码缓存自动反查（`--triton`）**：自动从 `~/.triton/cache`（`.ttir` `#loc`、`.json`、`.ptx`）和 `/tmp/torchinductor_*` 反查自定义 `@triton.jit` 与 `torch.compile` 融合算子的精确 `.py:line`、warp/stage 配置与 `fused_ops`。
+7. **外部无暂停 Python `asyncio` 协程栈解析（`--async-tasks`）**：针对 vLLM/SGLang 等异步调度器，外部直读 CPython 3.12 `asyncio` 任务与协程 `await` 调用链（穿透 `EpollSelector.select` 空壳），并直接关联到重叠的 GPU 气泡。
+8. **嵌入式 SQLite（`.cprof.db`）+ 渐进式 `inspect` + 内置 `cprof mcp`**：预建 `v_kernels`、`v_syncs`、`v_graph_nodes`、`v_triton_kernels`、`v_async_tasks` 语义视图，支持按 Token 预算 L0→L1→L2 钻取与直接 SQL 查询，不再让 AI 现写脚本扫几十 MB 的 JSONL。
 
 ## 编译构建
 

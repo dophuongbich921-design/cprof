@@ -8,6 +8,7 @@ use cprof_collector::procfs::{discover_processes, find_cupti_agent_so, monotonic
 use cprof_collector::python_sampler::ExternalPythonSampler;
 use cprof_core::inspect::{inspect_trace, round2, InspectOptions, DEFAULT_COMM_REGEX};
 use cprof_core::shm::ShmTriggerCoordinator;
+use cprof_core::triton::{default_inductor_cache_dirs, default_triton_cache_dirs, resolve_triton_kernels};
 use cprof_diff::diff_traces;
 use cprof_protocol::*;
 use cprof_store::*;
@@ -165,6 +166,14 @@ enum Commands {
         #[arg(long)]
         syncs: bool,
 
+        /// Show resolved Triton & TorchInductor kernel source files and compile metadata
+        #[arg(long)]
+        triton: bool,
+
+        /// Show active Python asyncio Task coroutine stacks
+        #[arg(long)]
+        async_tasks: bool,
+
         /// Regex for classifying communication kernels
         #[arg(long, default_value = DEFAULT_COMM_REGEX)]
         comm_regex: String,
@@ -306,12 +315,14 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
     // Spawn background host samplers (external CPython 3.12 + NVML health)
     let stop_flag = Arc::new(AtomicBool::new(false));
     let py_samples_buf: Arc<Mutex<Vec<StoredPythonSample>>> = Arc::new(Mutex::new(Vec::new()));
+    let async_samples_buf: Arc<Mutex<Vec<StoredAsyncSample>>> = Arc::new(Mutex::new(Vec::new()));
     let py_lost_count = Arc::new(Mutex::new(0u64));
     let gpu_health_buf: Arc<Mutex<Vec<StoredGpuHealth>>> = Arc::new(Mutex::new(Vec::new()));
 
     let stop_py = stop_flag.clone();
     let py_pids = params.pids.clone();
     let py_out = py_samples_buf.clone();
+    let async_out = async_samples_buf.clone();
     let py_lost = py_lost_count.clone();
     let do_py = params.python_sample;
     let py_thread = std::thread::spawn(move || {
@@ -327,15 +338,18 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
         }
         while !stop_py.load(Ordering::Acquire) {
             for s in &samplers {
-                let (mut batch, lost) = s.sample_once();
+                let (mut batch, mut abatch, lost) = s.sample_once();
                 if !batch.is_empty() {
                     py_out.lock().unwrap().append(&mut batch);
+                }
+                if !abatch.is_empty() {
+                    async_out.lock().unwrap().append(&mut abatch);
                 }
                 if lost > 0 {
                     *py_lost.lock().unwrap() += lost;
                 }
             }
-            std::thread::sleep(Duration::from_millis(2)); // ~500 Hz non-pausing sweep
+            std::thread::sleep(Duration::from_millis(2));
         }
     });
 
@@ -484,6 +498,20 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
 
     let py_vec = py_samples_buf.lock().unwrap().clone();
     store.insert_python_samples(&py_vec)?;
+    let async_vec = async_samples_buf.lock().unwrap().clone();
+    store.insert_async_samples(&async_vec)?;
+    let all_raw_names: Vec<String> = all_strings
+        .values()
+        .flat_map(|v| v.iter().map(|(_, s)| s.clone()))
+        .collect();
+    let triton_resolved: Vec<TritonSourceInfo> = resolve_triton_kernels(
+        &all_raw_names,
+        &default_triton_cache_dirs(),
+        &default_inductor_cache_dirs(),
+    )
+    .into_values()
+    .collect();
+    store.insert_triton_sources(&triton_resolved)?;
 
     let health_vec = gpu_health_buf.lock().unwrap().clone();
     store.insert_gpu_health(&health_vec)?;
@@ -524,6 +552,8 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
         graph_capture_nodes: all_graph_nodes.len() as u64,
         sync_events_with_stack: sync_with_stack,
         python_samples: py_vec.len() as u64,
+        async_task_samples: async_vec.len() as u64,
+        triton_kernels_resolved: triton_resolved.len() as u64,
         trigger_fired,
         trigger_kind: if trigger_fired {
             Some(trigger_kind_name(trigger_kind_u32).to_string())
@@ -672,11 +702,13 @@ fn main() -> Result<()> {
                 let t0 = Instant::now();
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 let py_buf: Arc<Mutex<Vec<StoredPythonSample>>> = Arc::new(Mutex::new(Vec::new()));
+                let async_buf: Arc<Mutex<Vec<StoredAsyncSample>>> = Arc::new(Mutex::new(Vec::new()));
                 let py_lost = Arc::new(Mutex::new(0u64));
                 let health_buf: Arc<Mutex<Vec<StoredGpuHealth>>> = Arc::new(Mutex::new(Vec::new()));
 
                 let stop_py = stop_flag.clone();
                 let py_out = py_buf.clone();
+                let async_out = async_buf.clone();
                 let py_l = py_lost.clone();
                 let py_thread = std::thread::spawn(move || {
                     if !python_sample {
@@ -688,9 +720,12 @@ fn main() -> Result<()> {
                             sampler = ExternalPythonSampler::attach(child_pid);
                         }
                         if let Some(ref s) = sampler {
-                            let (mut b, l) = s.sample_once();
+                            let (mut b, mut ab, l) = s.sample_once();
                             if !b.is_empty() {
                                 py_out.lock().unwrap().append(&mut b);
+                            }
+                            if !ab.is_empty() {
+                                async_out.lock().unwrap().append(&mut ab);
                             }
                             if l > 0 {
                                 *py_l.lock().unwrap() += l;
@@ -828,6 +863,17 @@ fn main() -> Result<()> {
                 store.insert_graph_nodes(&graph_nodes)?;
                 let pv = py_buf.lock().unwrap().clone();
                 store.insert_python_samples(&pv)?;
+                let av = async_buf.lock().unwrap().clone();
+                store.insert_async_samples(&av)?;
+                let raw_names: Vec<String> = strings.iter().map(|(_, s)| s.clone()).collect();
+                let triton_res: Vec<TritonSourceInfo> = resolve_triton_kernels(
+                    &raw_names,
+                    &default_triton_cache_dirs(),
+                    &default_inductor_cache_dirs(),
+                )
+                .into_values()
+                .collect();
+                store.insert_triton_sources(&triton_res)?;
                 let hv = health_buf.lock().unwrap().clone();
                 store.insert_gpu_health(&hv)?;
                 if parsed_mode == MODE_TRIGGER_RING {
@@ -859,6 +905,8 @@ fn main() -> Result<()> {
                     graph_capture_nodes: graph_nodes.len() as u64,
                     sync_events_with_stack: sync_with_stack,
                     python_samples: pv.len() as u64,
+                    async_task_samples: av.len() as u64,
+                    triton_kernels_resolved: triton_res.len() as u64,
                     trigger_fired,
                     trigger_kind: if trigger_fired {
                         Some(trigger_kind_name(trigger_kind_u32).to_string())
@@ -928,6 +976,8 @@ fn main() -> Result<()> {
             gap,
             graph,
             syncs,
+            triton,
+            async_tasks,
             comm_regex,
         } => {
             let opts = InspectOptions {
@@ -937,6 +987,8 @@ fn main() -> Result<()> {
                 gap_rank: gap,
                 graph_id: graph,
                 only_syncs: syncs,
+                only_triton: triton,
+                only_async: async_tasks,
             };
             let report = inspect_trace(&trace.display().to_string(), &opts)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
