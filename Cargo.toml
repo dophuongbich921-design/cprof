@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cprof-protocol",
+    "crates/cprof-store",
+    "crates/cprof-core",
+    "crates/cprof-collector",
+    "crates/cprof-diff",
+    "crates/cprof-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/dophuongbich921-design/cprof"
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+cpp_demangle = "0.4"
+libc = "0.2"
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled"] }
+schemars = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"

@@ -1,0 +1,637 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InspectReport",
+  "type": "object",
+  "required": [
+    "budget_tokens",
+    "estimated_tokens",
+    "graphs",
+    "level",
+    "quality",
+    "register_spill_kernels",
+    "schema_version",
+    "steps",
+    "time_budget",
+    "top_anomalies",
+    "top_gaps",
+    "top_kernels",
+    "top_python_hotspots",
+    "top_syncs",
+    "trace_path"
+  ],
+  "properties": {
+    "budget_tokens": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "estimated_tokens": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "graphs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/GraphSummary"
+      }
+    },
+    "level": {
+      "type": "string"
+    },
+    "quality": {
+      "$ref": "#/definitions/QualityReport"
+    },
+    "register_spill_kernels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "steps": {
+      "$ref": "#/definitions/StepSummary"
+    },
+    "time_budget": {
+      "$ref": "#/definitions/TimeBudget"
+    },
+    "top_anomalies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/AnomalyFinding"
+      }
+    },
+    "top_gaps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/GapSummary"
+      }
+    },
+    "top_kernels": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/KernelSummary"
+      }
+    },
+    "top_python_hotspots": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PythonHotspot"
+      }
+    },
+    "top_syncs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SyncFinding"
+      }
+    },
+    "trace_path": {
+      "type": "string"
+    },
+    "trigger_info": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/TriggerSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "AnomalyFinding": {
+      "type": "object",
+      "required": [
+        "code",
+        "impact_ms",
+        "next_command",
+        "severity",
+        "summary"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "impact_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "next_command": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "source_location": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "GapSummary": {
+      "type": "object",
+      "required": [
+        "device_id",
+        "duration_ms",
+        "end_ns",
+        "overlapping_python_top_frames",
+        "overlapping_syncs",
+        "pid",
+        "rank",
+        "start_ns"
+      ],
+      "properties": {
+        "device_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "duration_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "end_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "following_event": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "overlapping_python_top_frames": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "overlapping_syncs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SyncFinding"
+          }
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "preceding_event": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rank": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "start_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    },
+    "GraphNodeAttribution": {
+      "type": "object",
+      "required": [
+        "block",
+        "grid",
+        "kernel_name",
+        "node_index"
+      ],
+      "properties": {
+        "block": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "capture_python_stack": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "grid": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "kernel_name": {
+          "type": "string"
+        },
+        "node_index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "GraphSummary": {
+      "type": "object",
+      "required": [
+        "capture_id",
+        "captured_node_count",
+        "graph_id",
+        "p50_us",
+        "p95_us",
+        "replay_count",
+        "top_captured_nodes",
+        "total_ms"
+      ],
+      "properties": {
+        "capture_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "captured_node_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "graph_id": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "p50_us": {
+          "type": "number",
+          "format": "double"
+        },
+        "p95_us": {
+          "type": "number",
+          "format": "double"
+        },
+        "replay_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "top_captured_nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/GraphNodeAttribution"
+          }
+        },
+        "total_ms": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "KernelSummary": {
+      "type": "object",
+      "required": [
+        "avg_registers_per_thread",
+        "avg_shared_mem_bytes",
+        "category",
+        "count",
+        "max_us",
+        "name",
+        "p50_us",
+        "p95_us",
+        "raw_name",
+        "register_spill_count",
+        "sample_block",
+        "sample_grid",
+        "share_of_gpu_busy_pct",
+        "total_ms"
+      ],
+      "properties": {
+        "avg_registers_per_thread": {
+          "type": "number",
+          "format": "double"
+        },
+        "avg_shared_mem_bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "category": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_us": {
+          "type": "number",
+          "format": "double"
+        },
+        "name": {
+          "type": "string"
+        },
+        "p50_us": {
+          "type": "number",
+          "format": "double"
+        },
+        "p95_us": {
+          "type": "number",
+          "format": "double"
+        },
+        "raw_name": {
+          "type": "string"
+        },
+        "register_spill_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sample_block": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "sample_grid": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "share_of_gpu_busy_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "total_ms": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "PythonHotspot": {
+      "type": "object",
+      "required": [
+        "frame",
+        "gil_held_pct",
+        "sample_count",
+        "share_pct"
+      ],
+      "properties": {
+        "frame": {
+          "type": "string"
+        },
+        "gil_held_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "sample_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "share_pct": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "QualityReport": {
+      "type": "object",
+      "required": [
+        "clock_inverted_pairs",
+        "dropped_events",
+        "lost_python_samples",
+        "verdict",
+        "warnings"
+      ],
+      "properties": {
+        "clock_inverted_pairs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "dropped_events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "lost_python_samples": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "verdict": {
+          "$ref": "#/definitions/QualityVerdict"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "QualityVerdict": {
+      "type": "string",
+      "enum": [
+        "clean",
+        "degraded",
+        "invalid"
+      ]
+    },
+    "StepSummary": {
+      "type": "object",
+      "required": [
+        "cv_pct",
+        "detected",
+        "max_ms",
+        "method",
+        "p50_ms",
+        "p95_ms",
+        "step_count"
+      ],
+      "properties": {
+        "cv_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "detected": {
+          "type": "boolean"
+        },
+        "max_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "method": {
+          "type": "string"
+        },
+        "p50_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "p95_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "step_count": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SyncFinding": {
+      "type": "object",
+      "required": [
+        "api_name",
+        "bytes_total",
+        "count",
+        "max_ms",
+        "pageable_count",
+        "total_ms"
+      ],
+      "properties": {
+        "api_name": {
+          "type": "string"
+        },
+        "bytes_total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "max_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "pageable_count": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "python_stack": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total_ms": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "TimeBudget": {
+      "type": "object",
+      "required": [
+        "comm_ms",
+        "comm_only_pct",
+        "compute_ms",
+        "gpu_busy_ms",
+        "gpu_busy_pct",
+        "gpu_idle_ms",
+        "memcpy_ms",
+        "sync_stall_ms",
+        "window_ms"
+      ],
+      "properties": {
+        "comm_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "comm_only_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "compute_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "gpu_busy_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "gpu_busy_pct": {
+          "type": "number",
+          "format": "double"
+        },
+        "gpu_idle_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "memcpy_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "sync_stall_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "window_ms": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "TriggerSummary": {
+      "type": "object",
+      "required": [
+        "fired",
+        "kind",
+        "post_ms",
+        "pre_ms",
+        "trigger_pid",
+        "trigger_ts_ns"
+      ],
+      "properties": {
+        "fired": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "post_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "pre_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "trigger_pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "trigger_ts_ns": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        }
+      }
+    }
+  }
+}

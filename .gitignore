@@ -1,0 +1,11 @@
+/target
+/build
+*.so
+*.o
+*.cprof.db
+*.cprof.db-wal
+*.cprof.db-shm
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store

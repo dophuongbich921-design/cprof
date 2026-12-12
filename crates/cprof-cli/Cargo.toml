@@ -1,0 +1,21 @@
+[package]
+name = "cprof-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cprof"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cprof-collector = { path = "../cprof-collector" }
+cprof-core = { path = "../cprof-core" }
+cprof-diff = { path = "../cprof-diff" }
+cprof-protocol = { path = "../cprof-protocol" }
+cprof-store = { path = "../cprof-store" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true

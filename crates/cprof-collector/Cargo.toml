@@ -1,0 +1,14 @@
+[package]
+name = "cprof-collector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cprof-core = { path = "../cprof-core" }
+cprof-protocol = { path = "../cprof-protocol" }
+cprof-store = { path = "../cprof-store" }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

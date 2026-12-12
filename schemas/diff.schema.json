@@ -1,0 +1,190 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DiffReport",
+  "type": "object",
+  "required": [
+    "after_trace",
+    "before_trace",
+    "confounders",
+    "schema_version",
+    "stats",
+    "summary",
+    "sync_delta_ms",
+    "top_improvements",
+    "top_regressions",
+    "verdict",
+    "waterfall"
+  ],
+  "properties": {
+    "after_trace": {
+      "type": "string"
+    },
+    "before_trace": {
+      "type": "string"
+    },
+    "confounders": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "stats": {
+      "$ref": "#/definitions/StatisticalTest"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "sync_delta_ms": {
+      "type": "number",
+      "format": "double"
+    },
+    "top_improvements": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/KernelDelta"
+      }
+    },
+    "top_regressions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/KernelDelta"
+      }
+    },
+    "verdict": {
+      "type": "string"
+    },
+    "waterfall": {
+      "$ref": "#/definitions/DeltaWaterfall"
+    }
+  },
+  "definitions": {
+    "DeltaWaterfall": {
+      "type": "object",
+      "required": [
+        "comm_delta_ms",
+        "compute_delta_ms",
+        "host_gap_delta_ms",
+        "memcpy_delta_ms",
+        "overlap_delta_ms",
+        "total_delta_ms"
+      ],
+      "properties": {
+        "comm_delta_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "compute_delta_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "host_gap_delta_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "memcpy_delta_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "overlap_delta_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "total_delta_ms": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "KernelDelta": {
+      "type": "object",
+      "required": [
+        "after_ms",
+        "before_ms",
+        "delta_ms",
+        "name",
+        "pct_change"
+      ],
+      "properties": {
+        "after_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "before_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "delta_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "name": {
+          "type": "string"
+        },
+        "pct_change": {
+          "type": "number",
+          "format": "double"
+        }
+      }
+    },
+    "StatisticalTest": {
+      "type": "object",
+      "required": [
+        "after_median_ms",
+        "before_median_ms",
+        "delta_ci95_ms",
+        "mann_whitney_p",
+        "n_after",
+        "n_before",
+        "speedup_x",
+        "statistically_significant",
+        "unit"
+      ],
+      "properties": {
+        "after_median_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "before_median_ms": {
+          "type": "number",
+          "format": "double"
+        },
+        "delta_ci95_ms": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        },
+        "mann_whitney_p": {
+          "type": "number",
+          "format": "double"
+        },
+        "n_after": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "n_before": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0.0
+        },
+        "speedup_x": {
+          "type": "number",
+          "format": "double"
+        },
+        "statistically_significant": {
+          "type": "boolean"
+        },
+        "unit": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

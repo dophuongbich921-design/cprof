@@ -1,0 +1,13 @@
+[package]
+name = "cprof-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cpp_demangle.workspace = true
+cprof-protocol = { path = "../cprof-protocol" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true

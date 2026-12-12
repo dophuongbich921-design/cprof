@@ -1,0 +1,158 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DoctorReport",
+  "type": "object",
+  "required": [
+    "arch",
+    "capabilities",
+    "gpus",
+    "hostname",
+    "is_root",
+    "kernel_release",
+    "nvml_available",
+    "recommendations",
+    "schema_version",
+    "uid"
+  ],
+  "properties": {
+    "arch": {
+      "type": "string"
+    },
+    "capabilities": {
+      "$ref": "#/definitions/CapabilityMatrix"
+    },
+    "cuda_version_detected": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "cupti_agent_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "gpus": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/GpuInfo"
+      }
+    },
+    "hostname": {
+      "type": "string"
+    },
+    "is_root": {
+      "type": "boolean"
+    },
+    "kernel_release": {
+      "type": "string"
+    },
+    "nvml_available": {
+      "type": "boolean"
+    },
+    "recommendations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "uid": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "yama_ptrace_scope": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "CapabilityMatrix": {
+      "type": "object",
+      "required": [
+        "dormant_preload_attach",
+        "host_python_external_sample",
+        "hw_counters_pm_sampling",
+        "ptrace_blind_inject",
+        "shm_multi_process_trigger"
+      ],
+      "properties": {
+        "dormant_preload_attach": {
+          "type": "boolean"
+        },
+        "host_python_external_sample": {
+          "type": "boolean"
+        },
+        "hw_counters_pm_sampling": {
+          "type": "boolean"
+        },
+        "ptrace_blind_inject": {
+          "type": "boolean"
+        },
+        "shm_multi_process_trigger": {
+          "type": "boolean"
+        }
+      }
+    },
+    "GpuInfo": {
+      "type": "object",
+      "required": [
+        "index",
+        "memory_total_mib",
+        "memory_used_mib",
+        "name",
+        "sm_clock_mhz",
+        "temperature_c",
+        "throttle_reasons",
+        "uuid"
+      ],
+      "properties": {
+        "index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "memory_total_mib": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "memory_used_mib": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "name": {
+          "type": "string"
+        },
+        "sm_clock_mhz": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "temperature_c": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "throttle_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "uuid": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

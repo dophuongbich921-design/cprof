@@ -1,0 +1,12 @@
+[package]
+name = "cprof-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cprof-core = { path = "../cprof-core" }
+cprof-protocol = { path = "../cprof-protocol" }
+cprof-store = { path = "../cprof-store" }
+regex.workspace = true

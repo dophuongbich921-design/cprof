@@ -1,0 +1,46 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "QueryReport",
+  "type": "object",
+  "required": [
+    "columns",
+    "row_count",
+    "rows",
+    "schema_version",
+    "sql",
+    "trace_path",
+    "truncated"
+  ],
+  "properties": {
+    "columns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "row_count": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": true
+      }
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "sql": {
+      "type": "string"
+    },
+    "trace_path": {
+      "type": "string"
+    },
+    "truncated": {
+      "type": "boolean"
+    }
+  }
+}

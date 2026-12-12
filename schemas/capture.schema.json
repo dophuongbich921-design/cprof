@@ -1,0 +1,149 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "CaptureSummary",
+  "type": "object",
+  "required": [
+    "duration_ms",
+    "graph_capture_nodes",
+    "max_symbol_len",
+    "mode",
+    "pids",
+    "python_samples",
+    "quality",
+    "schema_version",
+    "status",
+    "sync_events_with_stack",
+    "total_events",
+    "trace_path",
+    "trigger_fired",
+    "truncated_symbols",
+    "unique_strings"
+  ],
+  "properties": {
+    "duration_ms": {
+      "type": "number",
+      "format": "double"
+    },
+    "graph_capture_nodes": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "max_symbol_len": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
+    "mode": {
+      "type": "string"
+    },
+    "pids": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "format": "uint32",
+        "minimum": 0.0
+      }
+    },
+    "python_samples": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "quality": {
+      "$ref": "#/definitions/QualityReport"
+    },
+    "schema_version": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "sync_events_with_stack": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "total_events": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "trace_path": {
+      "type": "string"
+    },
+    "trigger_fired": {
+      "type": "boolean"
+    },
+    "trigger_kind": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "trigger_pid": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "truncated_symbols": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    },
+    "unique_strings": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0.0
+    }
+  },
+  "definitions": {
+    "QualityReport": {
+      "type": "object",
+      "required": [
+        "clock_inverted_pairs",
+        "dropped_events",
+        "lost_python_samples",
+        "verdict",
+        "warnings"
+      ],
+      "properties": {
+        "clock_inverted_pairs": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "dropped_events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "lost_python_samples": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "verdict": {
+          "$ref": "#/definitions/QualityVerdict"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "QualityVerdict": {
+      "type": "string",
+      "enum": [
+        "clean",
+        "degraded",
+        "invalid"
+      ]
+    }
+  }
+}
