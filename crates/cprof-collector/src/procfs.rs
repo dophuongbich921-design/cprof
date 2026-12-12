@@ -109,6 +109,7 @@ pub fn run_doctor() -> DoctorReport {
         capabilities: CapabilityMatrix {
             dormant_preload_attach: agent_so.is_some(),
             host_python_external_sample: true,
+            host_python_independent_attach: ptrace_blind,
             ptrace_blind_inject: ptrace_blind,
             hw_counters_pm_sampling: hw_counters_ok,
             shm_multi_process_trigger: true,

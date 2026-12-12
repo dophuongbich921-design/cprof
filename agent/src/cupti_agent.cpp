@@ -208,6 +208,12 @@ struct PyStackResolver {
         return v > 0x10000ULL && (v & 0x7ULL) == 0 && v < 0x0000800000000000ULL;
     }
 
+    // CPython 3.12 _Py_CODEUNIT bytecode instructions are 2-byte aligned, NOT 8-byte aligned!
+    static inline bool valid_code_ptr(const void* p) {
+        uintptr_t v = reinterpret_cast<uintptr_t>(p);
+        return v > 0x10000ULL && (v & 0x1ULL) == 0 && v < 0x0000800000000000ULL;
+    }
+
     static bool read_py_unicode(const void* obj, char* dst, size_t dst_cap, size_t& out_len) {
         out_len = 0;
         if (!valid_ptr(obj)) return false;
@@ -283,7 +289,7 @@ struct PyStackResolver {
 
                 if (ok_file && ok_func) {
                     int lineno = firstlineno;
-                    if (py_code_addr2line && valid_ptr(prev_instr)) {
+                    if (py_code_addr2line && valid_code_ptr(prev_instr)) {
                         const uint8_t* code_start = cb + 192;
                         if (prev_instr >= code_start && (prev_instr - code_start) < 65536) {
                             int byte_off = static_cast<int>(prev_instr - code_start);

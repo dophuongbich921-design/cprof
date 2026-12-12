@@ -65,6 +65,7 @@ pub struct GpuInfo {
 pub struct CapabilityMatrix {
     pub dormant_preload_attach: bool,
     pub host_python_external_sample: bool,
+    pub host_python_independent_attach: bool,
     pub ptrace_blind_inject: bool,
     pub hw_counters_pm_sampling: bool,
     pub shm_multi_process_trigger: bool,
@@ -94,6 +95,8 @@ pub struct DiscoverReport {
 pub struct CaptureSummary {
     pub schema_version: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_exit_code: Option<i32>,
     pub trace_path: String,
     pub mode: String,
     pub pids: Vec<u32>,
@@ -282,8 +285,8 @@ pub struct StatisticalTest {
     pub before_median_ms: f64,
     pub after_median_ms: f64,
     pub speedup_x: f64,
-    pub delta_ci95_ms: [f64; 2],
-    pub mann_whitney_p: f64,
+    pub delta_ci95_ms: Option<[f64; 2]>,
+    pub mann_whitney_p: Option<f64>,
     pub statistically_significant: bool,
 }
 
@@ -316,6 +319,8 @@ pub struct QueryReport {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TritonSourceInfo {
     pub kernel_name: String,
+    pub block_threads: u32,
+    pub ambiguous: bool,
     pub source_file: Option<String>,
     pub source_line: Option<u32>,
     pub cache_dir: Option<String>,

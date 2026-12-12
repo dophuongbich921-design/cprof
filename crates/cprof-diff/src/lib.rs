@@ -204,31 +204,19 @@ pub fn diff_traces(before_path: &str, after_path: &str, comm_regex: Option<&str>
                 1.0 / (steps_a.len() as f64),
                 mb,
                 ma,
-                ci,
-                p,
+                Some(ci),
+                Some((p * 10000.0).round() / 10000.0),
             )
         } else {
-            // Fall back to comparing total window duration / per-kernel sample distributions
-            let kb: Vec<f64> = ev_b
-                .iter()
-                .filter(|e| e.kind == EVENT_KERNEL && e.end_ns >= e.start_ns)
-                .map(|e| (e.end_ns - e.start_ns) as f64 / 1e6)
-                .collect();
-            let ka: Vec<f64> = ev_a
-                .iter()
-                .filter(|e| e.kind == EVENT_KERNEL && e.end_ns >= e.start_ns)
-                .map(|e| (e.end_ns - e.start_ns) as f64 / 1e6)
-                .collect();
-            let p = mann_whitney_p(&kb, &ka);
-            let delta = ia.time_budget.window_ms - ib.time_budget.window_ms;
+            // Single-window fallback (n=1): NEVER fabricate statistical CI or p-value!
             (
                 "window_ms".to_string(),
                 1.0,
                 1.0,
                 ib.time_budget.window_ms,
                 ia.time_budget.window_ms,
-                [round3(delta), round3(delta)],
-                p,
+                None,
+                None,
             )
         };
 
@@ -282,14 +270,23 @@ pub fn diff_traces(before_path: &str, after_path: &str, comm_regex: Option<&str>
     deltas.truncate(8);
     let regressions = deltas;
 
-    let significant = if unit == "step_ms" {
-        p_val < 0.05 && (ci95[0] > 0.0 || ci95[1] < 0.0)
-    } else {
-        (total_delta.abs() / before_med.max(1e-6)) >= 0.03
+    let significant = match (unit.as_str(), p_val, ci95) {
+        ("step_ms", Some(p), Some(ci)) => p < 0.05 && (ci[0] > 0.0 || ci[1] < 0.0),
+        _ => false,
     };
 
+    let rel_change = total_delta.abs() / before_med.max(1e-6);
     let verdict = if !confounders.is_empty() {
         "CONFOUNDED"
+    } else if unit != "step_ms" {
+        // Honest non-statistical observation for single-window captures (n < 3 steps)
+        if rel_change < 0.03 {
+            "INSUFFICIENT_SAMPLES"
+        } else if total_delta < 0.0 {
+            "OBSERVED_FASTER"
+        } else {
+            "OBSERVED_SLOWER"
+        }
     } else if !significant {
         "NO_SIGNIFICANT_CHANGE"
     } else if total_delta < 0.0 {
@@ -298,15 +295,19 @@ pub fn diff_traces(before_path: &str, after_path: &str, comm_regex: Option<&str>
         "REGRESSED"
     };
 
+    let p_str = match p_val {
+        Some(p) => format!("p={:.4}", p),
+        None => "p=n/a (single window, need >=3 steps for significance)".to_string(),
+    };
     let summary = format!(
-        "{}: {:.3}ms -> {:.3}ms ({:.2}x, delta {:+.3}ms per {}, p={:.4}). Breakdown: compute {:+.3}ms, comm {:+.3}ms, memcpy {:+.3}ms, host_gap {:+.3}ms, sync {:+.3}ms.",
+        "{}: {:.3}ms -> {:.3}ms ({:.2}x, delta {:+.3}ms per {}, {}). Breakdown: compute {:+.3}ms, comm {:+.3}ms, memcpy {:+.3}ms, host_gap {:+.3}ms, sync {:+.3}ms.",
         verdict,
         before_med,
         after_med,
         speedup_x,
         total_delta,
         unit,
-        p_val,
+        p_str,
         waterfall.compute_delta_ms,
         waterfall.comm_delta_ms,
         waterfall.memcpy_delta_ms,
@@ -330,7 +331,7 @@ pub fn diff_traces(before_path: &str, after_path: &str, comm_regex: Option<&str>
             after_median_ms: round3(after_med),
             speedup_x: round3(speedup_x),
             delta_ci95_ms: ci95,
-            mann_whitney_p: (p_val * 10000.0).round() / 10000.0,
+            mann_whitney_p: p_val,
             statistically_significant: significant,
         },
         waterfall,
@@ -353,6 +354,40 @@ mod tests {
         let p = mann_whitney_p(&before, &after);
         assert!(ci[1] < -3.0, "expected negative CI, got {:?}", ci);
         assert!(p < 0.001, "expected tiny p-value, got {}", p);
+    }
+
+
+    #[test]
+    fn single_window_never_claims_statistical_significance() {
+        let p1 = std::env::temp_dir().join(format!("cprof_diff_sw1_{}.db", std::process::id()));
+        let p2 = std::env::temp_dir().join(format!("cprof_diff_sw2_{}.db", std::process::id()));
+        let mut s1 = TraceStore::create(&p1).unwrap();
+        s1.insert_strings(1, &[(1, "k_a".to_string())]).unwrap();
+        s1.insert_events(&[StoredEvent {
+            pid: 1, seq: 1, kind: EVENT_KERNEL, start_ns: 0, end_ns: 100_000_000,
+            tid: 1, device_id: 0, context_id: 1, stream_id: 1, correlation_id: 1,
+            name_id: 1, stack_id: 0, graph_id: 0, graph_node_id: 0, flags: 0, bytes: 0,
+            grid: [1,1,1], block: [128,1,1], registers_per_thread: 32, copy_kind: 0,
+            src_mem_kind: 0, dst_mem_kind: 0, static_shared_mem: 0, dynamic_shared_mem: 0,
+            local_mem_per_thread: 0, api_cbid: 0,
+        }]).unwrap();
+        let mut s2 = TraceStore::create(&p2).unwrap();
+        s2.insert_strings(1, &[(1, "k_a".to_string())]).unwrap();
+        s2.insert_events(&[StoredEvent {
+            pid: 1, seq: 1, kind: EVENT_KERNEL, start_ns: 0, end_ns: 50_000_000,
+            tid: 1, device_id: 0, context_id: 1, stream_id: 1, correlation_id: 1,
+            name_id: 1, stack_id: 0, graph_id: 0, graph_node_id: 0, flags: 0, bytes: 0,
+            grid: [1,1,1], block: [128,1,1], registers_per_thread: 32, copy_kind: 0,
+            src_mem_kind: 0, dst_mem_kind: 0, static_shared_mem: 0, dynamic_shared_mem: 0,
+            local_mem_per_thread: 0, api_cbid: 0,
+        }]).unwrap();
+        let rep = diff_traces(p1.to_str().unwrap(), p2.to_str().unwrap(), None).unwrap();
+        assert_eq!(rep.verdict, "OBSERVED_FASTER");
+        assert!(!rep.stats.statistically_significant);
+        assert!(rep.stats.mann_whitney_p.is_none());
+        assert!(rep.stats.delta_ci95_ms.is_none());
+        std::fs::remove_file(&p1).ok();
+        std::fs::remove_file(&p2).ok();
     }
 
     #[test]

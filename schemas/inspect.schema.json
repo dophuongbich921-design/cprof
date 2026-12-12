@@ -696,15 +696,25 @@
     "TritonSourceInfo": {
       "type": "object",
       "required": [
+        "ambiguous",
+        "block_threads",
         "fused_ops",
         "kernel_name"
       ],
       "properties": {
+        "ambiguous": {
+          "type": "boolean"
+        },
         "arch": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "block_threads": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
         },
         "cache_dir": {
           "type": [

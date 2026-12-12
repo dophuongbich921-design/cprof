@@ -25,6 +25,7 @@ const CFRAME_CURRENT_FRAME: usize = 0;
 
 const FRAME_CODE: usize = 0;
 const FRAME_PREVIOUS: usize = 8;
+const FRAME_PREV_INSTR: usize = 56;
 const FRAME_STACKTOP: usize = 64;
 const FRAME_OWNER: usize = 70;
 const FRAME_LOCALSPLUS: usize = 72;
@@ -33,6 +34,10 @@ const CODE_FIRSTLINENO: usize = 68;
 const CODE_FILENAME: usize = 112;
 const CODE_NAME: usize = 120;
 const CODE_QUALNAME: usize = 128;
+const CODE_LINETABLE: usize = 136;
+const CODE_ADAPTIVE: usize = 192;
+const BYTES_OB_SIZE: usize = 16;
+const BYTES_OB_SVAL: usize = 32;
 
 const PYOBJ_OB_TYPE: usize = 8;
 const PYTYPE_TP_NAME: usize = 24;
@@ -55,9 +60,9 @@ const TASK_CORO: usize = 136;
 const TASK_NAME: usize = 144;
 const GEN_GI_IFRAME: usize = 72;
 
-fn vm_read(pid: u32, remote_addr: usize, buf: &mut [u8]) -> bool {
+fn vm_read_with_errno(pid: u32, remote_addr: usize, buf: &mut [u8]) -> Result<(), i32> {
     if remote_addr < 0x10000 || remote_addr >= 0x0000_8000_0000_0000 {
-        return false;
+        return Err(libc::EFAULT);
     }
     let local = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut libc::c_void,
@@ -68,7 +73,17 @@ fn vm_read(pid: u32, remote_addr: usize, buf: &mut [u8]) -> bool {
         iov_len: buf.len(),
     };
     let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
-    n == buf.len() as isize
+    if n == buf.len() as isize {
+        Ok(())
+    } else if n < 0 {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
+    } else {
+        Err(libc::EIO)
+    }
+}
+
+fn vm_read(pid: u32, remote_addr: usize, buf: &mut [u8]) -> bool {
+    vm_read_with_errno(pid, remote_addr, buf).is_ok()
 }
 
 fn read_u64(pid: u32, addr: usize) -> Option<u64> {
@@ -137,14 +152,119 @@ fn read_py_unicode(pid: u32, obj_addr: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&data).into_owned())
 }
 
-fn read_code_frame_label(pid: u32, f_code: usize) -> Option<String> {
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 30 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= ((b & 0x3f) as u32) << shift;
+        if (b & 0x40) == 0 {
+            return Some(val);
+        }
+        shift += 6;
+    }
+    None
+}
+
+fn read_svarint(buf: &[u8], pos: &mut usize) -> Option<i32> {
+    let u = read_varint(buf, pos)?;
+    if (u & 1) != 0 {
+        Some(-((u >> 1) as i32))
+    } else {
+        Some((u >> 1) as i32)
+    }
+}
+
+/// Decode exact Python line number from CPython 3.11/3.12 `co_linetable` bytes.
+pub fn decode_py312_lineno(linetable: &[u8], firstlineno: i32, target_instr_idx: usize) -> Option<i32> {
+    let mut pos = 0usize;
+    let mut cur_instr = 0usize;
+    let mut cur_line = firstlineno;
+    while pos < linetable.len() {
+        let hdr = linetable[pos];
+        pos += 1;
+        if (hdr & 0x80) == 0 {
+            break;
+        }
+        let code = (hdr >> 3) & 0x0f;
+        let len = ((hdr & 0x07) as usize) + 1;
+        let has_line = match code {
+            0..=9 => {
+                // SHORT0..9: delta=0, 1 column byte
+                pos = pos.saturating_add(1);
+                true
+            }
+            10..=12 => {
+                // ONE_LINE0..2: delta=(code-10), 2 column bytes
+                cur_line += (code as i32) - 10;
+                pos = pos.saturating_add(2);
+                true
+            }
+            13 => {
+                // NO_COLUMN: svarint line delta
+                cur_line += read_svarint(linetable, &mut pos)?;
+                true
+            }
+            14 => {
+                // LONG: svarint line delta, varint end_line_delta, start_col, end_col
+                cur_line += read_svarint(linetable, &mut pos)?;
+                let _ = read_varint(linetable, &mut pos)?;
+                let _ = read_varint(linetable, &mut pos)?;
+                let _ = read_varint(linetable, &mut pos)?;
+                true
+            }
+            15 => {
+                // NONE: no line number
+                false
+            }
+            _ => false,
+        };
+        let next_instr = cur_instr + len;
+        if target_instr_idx < next_instr {
+            return if has_line { Some(cur_line) } else { None };
+        }
+        cur_instr = next_instr;
+    }
+    None
+}
+
+fn read_py_bytes(pid: u32, obj_addr: usize, max_len: usize) -> Option<Vec<u8>> {
+    let sz = read_u64(pid, obj_addr + BYTES_OB_SIZE)? as usize;
+    if sz == 0 || sz > max_len {
+        return None;
+    }
+    let mut buf = vec![0u8; sz];
+    if vm_read(pid, obj_addr + BYTES_OB_SVAL, &mut buf) {
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn read_code_frame_label(pid: u32, f_code: usize, prev_instr: usize) -> Option<String> {
     let fn_ptr = read_u64(pid, f_code + CODE_FILENAME)? as usize;
     let qn_ptr = read_u64(pid, f_code + CODE_QUALNAME)
         .filter(|&p| p != 0)
         .or_else(|| read_u64(pid, f_code + CODE_NAME))? as usize;
-    let line = read_i32(pid, f_code + CODE_FIRSTLINENO)?;
+    let firstlineno = read_i32(pid, f_code + CODE_FIRSTLINENO)?;
     let fname = read_py_unicode(pid, fn_ptr)?;
     let qname = read_py_unicode(pid, qn_ptr)?;
+
+    let mut line = firstlineno;
+    let code_start = f_code + CODE_ADAPTIVE;
+    if prev_instr >= code_start && (prev_instr - code_start) < 65536 {
+        let instr_idx = (prev_instr - code_start) / 2;
+        if let Some(lt_ptr) = read_u64(pid, f_code + CODE_LINETABLE) {
+            if let Some(lt_bytes) = read_py_bytes(pid, lt_ptr as usize, 16384) {
+                if let Some(exact) = decode_py312_lineno(&lt_bytes, firstlineno, instr_idx) {
+                    if exact > 0 {
+                        line = exact;
+                    }
+                }
+            }
+        }
+    }
     Some(format!("{}:{}:{}", short_path(&fname), line, qname))
 }
 
@@ -305,7 +425,8 @@ fn walk_coroutine_chain(pid: u32, start_coro: usize) -> Vec<String> {
         let Some(f_code) = read_u64(pid, iframe + FRAME_CODE) else {
             break;
         };
-        if let Some(label) = read_code_frame_label(pid, f_code as usize) {
+        let prev_instr = read_u64(pid, iframe + FRAME_PREV_INSTR).unwrap_or(0) as usize;
+        if let Some(label) = read_code_frame_label(pid, f_code as usize, prev_instr) {
             frames.push(label);
         }
         let stacktop = read_i32(pid, iframe + FRAME_STACKTOP).unwrap_or(0);
@@ -469,6 +590,7 @@ pub struct ExternalPythonSampler {
     pid: u32,
     pyruntime_addr: usize,
     cached_asyncio_dict: std::cell::Cell<usize>,
+    pub last_errno: std::cell::Cell<i32>,
 }
 
 unsafe impl Send for ExternalPythonSampler {}
@@ -480,6 +602,7 @@ impl ExternalPythonSampler {
             pid,
             pyruntime_addr,
             cached_asyncio_dict: std::cell::Cell::new(0),
+            last_errno: std::cell::Cell::new(0),
         })
     }
 
@@ -489,9 +612,12 @@ impl ExternalPythonSampler {
         let mut lost = 0u64;
         let ts = monotonic_ns();
 
-        let Some(interp) = read_u64(self.pid, self.pyruntime_addr + PYRUNTIME_INTERP_HEAD) else {
+        let mut ibuf = [0u8; 8];
+        if let Err(err) = vm_read_with_errno(self.pid, self.pyruntime_addr + PYRUNTIME_INTERP_HEAD, &mut ibuf) {
+            self.last_errno.set(err);
             return (out, async_out, 1);
-        };
+        }
+        let interp = u64::from_ne_bytes(ibuf);
         if interp == 0 {
             return (out, async_out, 0);
         }
@@ -525,7 +651,10 @@ impl ExternalPythonSampler {
                 let prev = u64::from_ne_bytes(fbuf[FRAME_PREVIOUS..FRAME_PREVIOUS + 8].try_into().unwrap());
                 let owner = fbuf[FRAME_OWNER] as i8;
                 if owner != 3 && f_code != 0 {
-                    if let Some(label) = read_code_frame_label(self.pid, f_code as usize) {
+                    let prev_instr = u64::from_ne_bytes(
+                        fbuf[FRAME_PREV_INSTR..FRAME_PREV_INSTR + 8].try_into().unwrap(),
+                    ) as usize;
+                    if let Some(label) = read_code_frame_label(self.pid, f_code as usize, prev_instr) {
                         frames.push(label);
                     }
                 }
@@ -640,5 +769,23 @@ impl ExternalPythonSampler {
                 coro_stack: frames.join(" -> "),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_py312_linetable_short_and_oneline() {
+        // Entry 1: code=0 (SHORT0, delta=0), len=2 (hdr=0x81), col=0x00 -> instrs 0..2 at line 10
+        // Entry 2: code=11 (ONE_LINE1, delta=+1), len=1 (hdr=0x80 | (11<<3) | 0 = 0xd8), cols 0,1 -> instr 2 at line 11
+        // Entry 3: code=12 (ONE_LINE2, delta=+2), len=2 (hdr=0x80 | (12<<3) | 1 = 0xe1), cols 0,1 -> instrs 3..5 at line 13
+        let lt = [0x81u8, 0x00, 0xd8, 0x00, 0x01, 0xe1, 0x00, 0x01];
+        assert_eq!(decode_py312_lineno(&lt, 10, 0), Some(10));
+        assert_eq!(decode_py312_lineno(&lt, 10, 1), Some(10));
+        assert_eq!(decode_py312_lineno(&lt, 10, 2), Some(11));
+        assert_eq!(decode_py312_lineno(&lt, 10, 3), Some(13));
+        assert_eq!(decode_py312_lineno(&lt, 10, 4), Some(13));
     }
 }

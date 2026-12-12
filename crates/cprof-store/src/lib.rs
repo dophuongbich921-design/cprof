@@ -229,7 +229,9 @@ impl TraceStore {
              CREATE INDEX idx_async_time ON async_samples(timestamp_ns, pid);
 
              CREATE TABLE triton_sources (
-                 kernel_name TEXT PRIMARY KEY,
+                 kernel_name TEXT NOT NULL,
+                 block_threads INTEGER NOT NULL DEFAULT 0,
+                 ambiguous INTEGER NOT NULL DEFAULT 0,
                  source_file TEXT,
                  source_line INTEGER,
                  cache_dir TEXT,
@@ -245,7 +247,8 @@ impl TraceStore {
                  arch TEXT,
                  num_load INTEGER,
                  num_reduction INTEGER,
-                 grid_type TEXT
+                 grid_type TEXT,
+                 PRIMARY KEY (kernel_name, block_threads)
              );
 
              CREATE TABLE triggers (
@@ -317,10 +320,13 @@ impl TraceStore {
                  k.pid,
                  k.device_id,
                  k.kernel_name,
+                 k.block_x,
                  k.duration_us,
                  k.registers_per_thread,
                  k.shared_mem_bytes,
                  k.register_spill,
+                 t.block_threads,
+                 t.ambiguous,
                  t.source_file,
                  t.source_line,
                  t.inductor_kind,
@@ -329,7 +335,16 @@ impl TraceStore {
                  t.ptx_path,
                  t.inductor_py_path
              FROM v_kernels k
-             INNER JOIN triton_sources t ON k.raw_name = t.kernel_name;
+             INNER JOIN triton_sources t
+               ON k.raw_name = t.kernel_name
+              AND (
+                    t.block_threads = (k.block_x * k.block_y * k.block_z)
+                 OR (t.block_threads = 0 AND NOT EXISTS (
+                        SELECT 1 FROM triton_sources t2
+                        WHERE t2.kernel_name = k.raw_name
+                          AND t2.block_threads = (k.block_x * k.block_y * k.block_z)
+                    ))
+              );
 
             ",
         )?;
@@ -510,15 +525,17 @@ impl TraceStore {
         {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO triton_sources(
-                    kernel_name, source_file, source_line, cache_dir, ttir_path, ptx_path,
+                    kernel_name, block_threads, ambiguous, source_file, source_line, cache_dir, ttir_path, ptx_path,
                     triton_source_path, inductor_py_path, inductor_kind, fused_ops_json,
                     num_warps, num_stages, shared_bytes, arch, num_load, num_reduction, grid_type
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?;
             for t in sources {
                 let ops_json = serde_json::to_string(&t.fused_ops).unwrap_or_else(|_| "[]".to_string());
                 stmt.execute(params![
                     &t.kernel_name,
+                    t.block_threads as i64,
+                    if t.ambiguous { 1i64 } else { 0i64 },
                     t.source_file.as_deref(),
                     t.source_line.map(|v| v as i64),
                     t.cache_dir.as_deref(),
@@ -564,10 +581,10 @@ impl TraceStore {
         Ok(out)
     }
 
-    pub fn load_triton_sources(&self) -> Result<HashMap<String, TritonSourceInfo>> {
+    pub fn load_triton_sources(&self) -> Result<HashMap<(String, u32), TritonSourceInfo>> {
         let mut map = HashMap::new();
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT kernel_name, source_file, source_line, cache_dir, ttir_path, ptx_path,
+            "SELECT kernel_name, block_threads, ambiguous, source_file, source_line, cache_dir, ttir_path, ptx_path,
                     triton_source_path, inductor_py_path, inductor_kind, fused_ops_json,
                     num_warps, num_stages, shared_bytes, arch, num_load, num_reduction, grid_type
              FROM triton_sources",
@@ -575,31 +592,33 @@ impl TraceStore {
             return Ok(map);
         };
         let rows = stmt.query_map([], |r| {
-            let ops_json: String = r.get(9)?;
+            let ops_json: String = r.get(11)?;
             let fused_ops: Vec<String> = serde_json::from_str(&ops_json).unwrap_or_default();
             Ok(TritonSourceInfo {
                 kernel_name: r.get(0)?,
-                source_file: r.get(1)?,
-                source_line: r.get::<_, Option<i64>>(2)?.map(|v| v as u32),
-                cache_dir: r.get(3)?,
-                ttir_path: r.get(4)?,
-                ptx_path: r.get(5)?,
-                triton_source_path: r.get(6)?,
-                inductor_py_path: r.get(7)?,
-                inductor_kind: r.get(8)?,
+                block_threads: r.get::<_, i64>(1)? as u32,
+                ambiguous: r.get::<_, i64>(2)? != 0,
+                source_file: r.get(3)?,
+                source_line: r.get::<_, Option<i64>>(4)?.map(|v| v as u32),
+                cache_dir: r.get(5)?,
+                ttir_path: r.get(6)?,
+                ptx_path: r.get(7)?,
+                triton_source_path: r.get(8)?,
+                inductor_py_path: r.get(9)?,
+                inductor_kind: r.get(10)?,
                 fused_ops,
-                num_warps: r.get::<_, Option<i64>>(10)?.map(|v| v as u32),
-                num_stages: r.get::<_, Option<i64>>(11)?.map(|v| v as u32),
-                shared_bytes: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
-                arch: r.get(13)?,
-                num_load: r.get::<_, Option<i64>>(14)?.map(|v| v as u32),
-                num_reduction: r.get::<_, Option<i64>>(15)?.map(|v| v as u32),
-                grid_type: r.get(16)?,
+                num_warps: r.get::<_, Option<i64>>(12)?.map(|v| v as u32),
+                num_stages: r.get::<_, Option<i64>>(13)?.map(|v| v as u32),
+                shared_bytes: r.get::<_, Option<i64>>(14)?.map(|v| v as u64),
+                arch: r.get(15)?,
+                num_load: r.get::<_, Option<i64>>(16)?.map(|v| v as u32),
+                num_reduction: r.get::<_, Option<i64>>(17)?.map(|v| v as u32),
+                grid_type: r.get(18)?,
             })
         })?;
         for row in rows {
             let info = row?;
-            map.insert(info.kernel_name.clone(), info);
+            map.insert((info.kernel_name.clone(), info.block_threads), info);
         }
         Ok(map)
     }

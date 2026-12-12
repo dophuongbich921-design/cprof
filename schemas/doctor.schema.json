@@ -80,6 +80,7 @@
       "required": [
         "dormant_preload_attach",
         "host_python_external_sample",
+        "host_python_independent_attach",
         "hw_counters_pm_sampling",
         "ptrace_blind_inject",
         "shm_multi_process_trigger"
@@ -89,6 +90,9 @@
           "type": "boolean"
         },
         "host_python_external_sample": {
+          "type": "boolean"
+        },
+        "host_python_independent_attach": {
           "type": "boolean"
         },
         "hw_counters_pm_sampling": {

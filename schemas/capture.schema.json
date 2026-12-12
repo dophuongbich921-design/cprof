@@ -27,6 +27,13 @@
       "format": "uint64",
       "minimum": 0.0
     },
+    "child_exit_code": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int32"
+    },
     "duration_ms": {
       "type": "number",
       "format": "double"

@@ -134,8 +134,6 @@
       "required": [
         "after_median_ms",
         "before_median_ms",
-        "delta_ci95_ms",
-        "mann_whitney_p",
         "n_after",
         "n_before",
         "speedup_x",
@@ -152,7 +150,10 @@
           "format": "double"
         },
         "delta_ci95_ms": {
-          "type": "array",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "number",
             "format": "double"
@@ -161,7 +162,10 @@
           "minItems": 2
         },
         "mann_whitney_p": {
-          "type": "number",
+          "type": [
+            "number",
+            "null"
+          ],
           "format": "double"
         },
         "n_after": {

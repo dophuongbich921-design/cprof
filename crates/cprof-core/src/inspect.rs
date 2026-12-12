@@ -1,6 +1,6 @@
 use anyhow::Result;
 use cprof_protocol::*;
-use crate::triton::{default_inductor_cache_dirs, default_triton_cache_dirs, resolve_triton_kernels};
+use crate::triton::{default_inductor_cache_dirs, default_triton_cache_dirs, is_potential_triton_kernel, resolve_triton_variants};
 use cprof_store::*;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
@@ -235,10 +235,30 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
+    let py_requested = store.get_meta("python_sample_requested").as_deref() == Some("1");
+    let py_error = store.get_meta("python_sample_error");
+    let child_exit_code = store
+        .get_meta("child_exit_code")
+        .and_then(|v| v.parse::<i32>().ok());
+    let target_failed = child_exit_code.map(|c| c != 0).unwrap_or(false);
+
     let mut clock_inverted = 0u64;
     let mut warnings = Vec::new();
+    if target_failed {
+        warnings.push(format!(
+            "TARGET_EXITED_NONZERO: child exited with code {}",
+            child_exit_code.unwrap_or(-1)
+        ));
+    }
     if dropped_events > 0 {
         warnings.push(format!("DROPPED_EVENTS: {} GPU records dropped; increase --capacity", dropped_events));
+    }
+    if let Some(ref pe) = py_error {
+        if !pe.is_empty() {
+            warnings.push(pe.clone());
+        }
+    } else if py_requested && py_samples.is_empty() {
+        warnings.push("PYTHON_SAMPLE_EMPTY: --python-sample requested but 0 samples collected".to_string());
     }
     if lost_py > 0 {
         warnings.push(format!("LOST_PYTHON_SAMPLES: {} external Python reads discarded", lost_py));
@@ -263,7 +283,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         grid: [i32; 3],
         block: [i32; 3],
     }
-    let mut kernel_map: HashMap<String, KernelAgg> = HashMap::new();
+    let mut kernel_map: HashMap<(String, u32), KernelAgg> = HashMap::new();
 
     struct SyncAgg {
         api_name: String,
@@ -314,7 +334,12 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
                     .push((ev.start_ns, end, dem.clone()));
 
                 let dur_us = (end - ev.start_ns) as f64 / 1000.0;
-                let entry = kernel_map.entry(dem).or_insert_with(|| KernelAgg {
+                let block_threads = if is_potential_triton_kernel(&raw) {
+                    (ev.block[0].max(1) * ev.block[1].max(1) * ev.block[2].max(1)) as u32
+                } else {
+                    0
+                };
+                let entry = kernel_map.entry((dem, block_threads)).or_insert_with(|| KernelAgg {
                     raw,
                     category: cat.to_string(),
                     durs_us: Vec::new(),
@@ -436,25 +461,31 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         },
     };
 
-    // Resolve any Triton/Inductor kernels not already cached in DB
-    let missing_names: Vec<String> = kernel_map
-        .values()
-        .map(|a| a.raw.clone())
-        .filter(|r| !triton_map.contains_key(r))
+    // Resolve any Triton/Inductor (kernel_name, block_threads) variants not already cached in DB
+    let missing_pairs: Vec<(String, u32)> = kernel_map
+        .iter()
+        .map(|((_, bt), a)| (a.raw.clone(), *bt))
+        .filter(|pair| !triton_map.contains_key(pair))
         .collect();
-    if !missing_names.is_empty() {
-        let freshly = resolve_triton_kernels(
-            &missing_names,
+    if !missing_pairs.is_empty() {
+        let freshly = resolve_triton_variants(
+            &missing_pairs,
             &default_triton_cache_dirs(),
             &default_inductor_cache_dirs(),
         );
         triton_map.extend(freshly);
     }
 
+    // Count how many distinct block_threads variants each kernel name has
+    let mut name_variant_counts: HashMap<String, usize> = HashMap::new();
+    for (name, _) in kernel_map.keys() {
+        *name_variant_counts.entry(name.clone()).or_insert(0) += 1;
+    }
+
     // Build top kernels
     let mut kernels: Vec<KernelSummary> = kernel_map
         .into_iter()
-        .map(|(name, mut agg)| {
+        .map(|((name, bt), mut agg)| {
             agg.durs_us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let count = agg.durs_us.len() as u64;
             let total_us: f64 = agg.durs_us.iter().sum();
@@ -464,10 +495,18 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             } else {
                 0.0
             };
-            let tsrc = triton_map.get(&agg.raw).cloned();
+            let tsrc = triton_map
+                .get(&(agg.raw.clone(), bt))
+                .or_else(|| triton_map.get(&(agg.raw.clone(), 0)))
+                .cloned();
             let category = if tsrc.is_some() { "triton".to_string() } else { agg.category };
+            let display_name = if bt > 0 && *name_variant_counts.get(&name).unwrap_or(&1) > 1 {
+                format!("{} [block={}]", name, bt)
+            } else {
+                name
+            };
             KernelSummary {
-                name,
+                name: display_name,
                 raw_name: agg.raw,
                 category,
                 count,
@@ -829,7 +868,10 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         }
     }
 
-    let verdict = if dropped_events > 0 || clock_inverted > 0 {
+    let py_degraded = py_error.is_some() || (py_requested && py_samples.is_empty());
+    let verdict = if target_failed {
+        QualityVerdict::Invalid
+    } else if dropped_events > 0 || clock_inverted > 0 || py_degraded {
         QualityVerdict::Degraded
     } else {
         QualityVerdict::Clean
@@ -871,7 +913,58 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         trigger_info,
     };
 
-    let serialized = serde_json::to_string(&report)?;
+    let mut serialized = serde_json::to_string(&report)?;
     report.estimated_tokens = serialized.len() / 4;
+    // Dynamically enforce --budget-tokens by trimming lower-priority detail lists first
+    if opts.budget_tokens > 0 && report.estimated_tokens > opts.budget_tokens {
+        for _ in 0..32 {
+            if report.estimated_tokens <= opts.budget_tokens {
+                break;
+            }
+            let mut trimmed = false;
+            if report.top_gaps.len() > 1 {
+                report.top_gaps.pop();
+                trimmed = true;
+            } else if report.top_python_hotspots.len() > 2 {
+                report.top_python_hotspots.pop();
+                trimmed = true;
+            } else if report.top_async_tasks.len() > 2 {
+                report.top_async_tasks.pop();
+                trimmed = true;
+            } else if report.triton_sources.len() > 2 {
+                report.triton_sources.pop();
+                trimmed = true;
+            } else if report.top_kernels.len() > 2 {
+                report.top_kernels.pop();
+                trimmed = true;
+            } else if report.top_syncs.len() > 2 {
+                report.top_syncs.pop();
+                trimmed = true;
+            } else if !report.graphs.is_empty() && report.graphs[0].top_captured_nodes.len() > 2 {
+                report.graphs[0].top_captured_nodes.pop();
+                trimmed = true;
+            } else if !report.top_gaps.is_empty() {
+                report.top_gaps.clear();
+                trimmed = true;
+            } else if !report.top_python_hotspots.is_empty() {
+                report.top_python_hotspots.clear();
+                trimmed = true;
+            } else if !report.top_async_tasks.is_empty() {
+                report.top_async_tasks.clear();
+                trimmed = true;
+            } else if !report.triton_sources.is_empty() {
+                report.triton_sources.clear();
+                trimmed = true;
+            } else if !report.top_kernels.is_empty() {
+                report.top_kernels.pop();
+                trimmed = true;
+            }
+            if !trimmed {
+                break;
+            }
+            serialized = serde_json::to_string(&report)?;
+            report.estimated_tokens = serialized.len() / 4;
+        }
+    }
     Ok(report)
 }

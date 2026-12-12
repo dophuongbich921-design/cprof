@@ -8,13 +8,15 @@ use cprof_collector::procfs::{discover_processes, find_cupti_agent_so, monotonic
 use cprof_collector::python_sampler::ExternalPythonSampler;
 use cprof_core::inspect::{inspect_trace, round2, InspectOptions, DEFAULT_COMM_REGEX};
 use cprof_core::shm::ShmTriggerCoordinator;
-use cprof_core::triton::{default_inductor_cache_dirs, default_triton_cache_dirs, resolve_triton_kernels};
+use cprof_core::triton::{default_inductor_cache_dirs, default_triton_cache_dirs, resolve_triton_variants};
 use cprof_diff::diff_traces;
 use cprof_protocol::*;
 use cprof_store::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::os::unix::io::FromRawFd;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -244,24 +246,83 @@ struct AttachParams {
     wait_for_exit_pid: Option<u32>,
 }
 
-fn pid_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{}", pid)).exists()
+
+fn exit_status_code(st: ExitStatus) -> i32 {
+    if let Some(code) = st.code() {
+        code
+    } else if let Some(sig) = st.signal() {
+        128 + sig
+    } else {
+        1
+    }
 }
 
-fn wait_for_agent_socket(pid: u32, timeout_ms: u64) -> bool {
+fn stderr_stdio() -> Stdio {
+    unsafe {
+        let fd = libc::dup(2);
+        if fd >= 0 {
+            Stdio::from(std::fs::File::from_raw_fd(fd))
+        } else {
+            Stdio::null()
+        }
+    }
+}
+
+fn wait_for_agent_socket_child(child: &mut Child, timeout_ms: u64) -> (bool, Option<ExitStatus>) {
+    let pid = child.id();
     let sock = agent_socket_path(pid);
     let start = Instant::now();
     while start.elapsed().as_millis() < timeout_ms as u128 {
         if sock.exists() {
-            return true;
+            return (true, None);
         }
-        if !pid_alive(pid) {
-            return false;
+        if let Ok(Some(status)) = child.try_wait() {
+            return (sock.exists(), Some(status));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    sock.exists()
+    (sock.exists(), child.try_wait().ok().flatten())
 }
+
+fn collect_triton_pairs(
+    events: &[StoredEvent],
+    strings_by_pid: &HashMap<u32, HashMap<u32, String>>,
+) -> Vec<(String, u32)> {
+    let mut pairs = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in events.iter().filter(|e| e.kind == EVENT_KERNEL) {
+        if let Some(name) = strings_by_pid.get(&e.pid).and_then(|m| m.get(&e.name_id)) {
+            let bt = (e.block[0].max(1) * e.block[1].max(1) * e.block[2].max(1)) as u32;
+            if seen.insert((name.clone(), bt)) {
+                pairs.push((name.clone(), bt));
+            }
+        }
+    }
+    pairs
+}
+
+fn format_python_sample_error(errno: i32, samples: usize, lost: u64) -> Option<String> {
+    if errno == libc::EPERM || errno == libc::EACCES {
+        Some(format!(
+            "PYTHON_SAMPLE_EPERM: process_vm_readv denied (errno={}); yama/ptrace_scope=1 blocks independent attach without root — use `cprof run --python-sample` instead (samples={}, lost={})",
+            errno, samples, lost
+        ))
+    } else if samples == 0 && lost > 0 {
+        Some(format!(
+            "PYTHON_SAMPLE_FAILED: 0 Python samples collected with {} failed reads (errno={})",
+            lost, errno
+        ))
+    } else if samples == 0 {
+        Some("PYTHON_SAMPLE_EMPTY: --python-sample requested but 0 Python samples were collected".to_string())
+    } else {
+        None
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{}", pid)).exists()
+}
+
 
 fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
     let t0 = Instant::now();
@@ -317,6 +378,7 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
     let py_samples_buf: Arc<Mutex<Vec<StoredPythonSample>>> = Arc::new(Mutex::new(Vec::new()));
     let async_samples_buf: Arc<Mutex<Vec<StoredAsyncSample>>> = Arc::new(Mutex::new(Vec::new()));
     let py_lost_count = Arc::new(Mutex::new(0u64));
+    let py_last_errno = Arc::new(Mutex::new(0i32));
     let gpu_health_buf: Arc<Mutex<Vec<StoredGpuHealth>>> = Arc::new(Mutex::new(Vec::new()));
 
     let stop_py = stop_flag.clone();
@@ -324,6 +386,7 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
     let py_out = py_samples_buf.clone();
     let async_out = async_samples_buf.clone();
     let py_lost = py_lost_count.clone();
+    let py_err_ref = py_last_errno.clone();
     let do_py = params.python_sample;
     let py_thread = std::thread::spawn(move || {
         if !do_py {
@@ -347,6 +410,10 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
                 }
                 if lost > 0 {
                     *py_lost.lock().unwrap() += lost;
+                    let e = s.last_errno.get();
+                    if e != 0 {
+                        *py_err_ref.lock().unwrap() = e;
+                    }
                 }
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -500,12 +567,16 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
     store.insert_python_samples(&py_vec)?;
     let async_vec = async_samples_buf.lock().unwrap().clone();
     store.insert_async_samples(&async_vec)?;
-    let all_raw_names: Vec<String> = all_strings
-        .values()
-        .flat_map(|v| v.iter().map(|(_, s)| s.clone()))
-        .collect();
-    let triton_resolved: Vec<TritonSourceInfo> = resolve_triton_kernels(
-        &all_raw_names,
+    let mut str_lookup: HashMap<u32, HashMap<u32, String>> = HashMap::new();
+    for (p, strs) in &all_strings {
+        let m = str_lookup.entry(*p).or_default();
+        for (id, text) in strs {
+            m.insert(*id, text.clone());
+        }
+    }
+    let triton_pairs = collect_triton_pairs(&all_events, &str_lookup);
+    let triton_resolved: Vec<TritonSourceInfo> = resolve_triton_variants(
+        &triton_pairs,
         &default_triton_cache_dirs(),
         &default_inductor_cache_dirs(),
     )
@@ -532,7 +603,21 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
         .filter(|e| e.kind == EVENT_SYNC && e.stack_id != 0)
         .count() as u64;
 
-    let verdict = if dropped_total > 0 {
+    let mut py_degraded = false;
+    if params.python_sample {
+        store.set_meta("python_sample_requested", "1")?;
+        let py_errno = *py_last_errno.lock().unwrap();
+        if let Some(msg) = format_python_sample_error(py_errno, py_vec.len(), lost_py) {
+            store.set_meta("python_sample_error", &msg)?;
+            warnings.push(msg);
+            py_degraded = true;
+        }
+    }
+    if all_events.is_empty() && py_vec.is_empty() {
+        warnings.push("NO_EVENTS_CAPTURED: 0 GPU events and 0 Python samples captured".to_string());
+    }
+
+    let verdict = if dropped_total > 0 || py_degraded || (all_events.is_empty() && py_vec.is_empty()) {
         QualityVerdict::Degraded
     } else {
         QualityVerdict::Clean
@@ -541,6 +626,7 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
     Ok(CaptureSummary {
         schema_version: SCHEMA_VERSION.to_string(),
         status: "completed".to_string(),
+        child_exit_code: None,
         trace_path: params.out.display().to_string(),
         mode: mode_name(params.mode).to_string(),
         pids: params.pids,
@@ -668,23 +754,24 @@ fn main() -> Result<()> {
                 }
             }
 
-            // Redirect child stdout to stderr so `cprof run` stdout stays clean JSON for AI agents!
-            cmd.stdout(Stdio::inherit());
+            // Redirect child stdout to stderr so `cprof run` stdout stays 100% pure JSON!
+            cmd.stdout(stderr_stdio());
             cmd.stderr(Stdio::inherit());
             let mut child = cmd.spawn().context("failed to spawn child command")?;
             let child_pid = child.id();
 
-            // Wait for CUDA init to open the agent socket
-            let sock_ready = wait_for_agent_socket(child_pid, 15_000);
-            if delay_ms > 0 {
+            // Wait for CUDA init to open the agent socket, aborting immediately if child exits early!
+            let (sock_ready, mut early_status) = wait_for_agent_socket_child(&mut child, 15_000);
+            if early_status.is_none() && delay_ms > 0 {
                 std::thread::sleep(Duration::from_millis(delay_ms));
+                early_status = child.try_wait().ok().flatten();
             }
 
-            let summary = if delay_ms > 0 && sock_ready {
+            let (summary, final_exit_code) = if delay_ms > 0 && sock_ready && early_status.is_none() {
                 drop(shm_coord);
-                let s = run_coordinated_capture(AttachParams {
+                let mut s = run_coordinated_capture(AttachParams {
                     pids: vec![child_pid],
-                    out,
+                    out: out.clone(),
                     mode: parsed_mode,
                     duration_ms,
                     capacity,
@@ -695,8 +782,15 @@ fn main() -> Result<()> {
                     python_sample,
                     wait_for_exit_pid: Some(child_pid),
                 })?;
-                let _ = child.wait();
-                s
+                let st = child.wait()?;
+                let code = exit_status_code(st);
+                s.child_exit_code = Some(code);
+                if code != 0 {
+                    s.status = "target_failed".to_string();
+                    s.quality.verdict = QualityVerdict::Invalid;
+                    s.quality.warnings.push(format!("TARGET_EXITED_NONZERO: child exited with code {}", code));
+                }
+                (s, code)
             } else {
                 // Auto-armed mode: stream snapshots while child runs, then stop cleanly before/at exit
                 let t0 = Instant::now();
@@ -704,12 +798,14 @@ fn main() -> Result<()> {
                 let py_buf: Arc<Mutex<Vec<StoredPythonSample>>> = Arc::new(Mutex::new(Vec::new()));
                 let async_buf: Arc<Mutex<Vec<StoredAsyncSample>>> = Arc::new(Mutex::new(Vec::new()));
                 let py_lost = Arc::new(Mutex::new(0u64));
+                let py_errno2 = Arc::new(Mutex::new(0i32));
                 let health_buf: Arc<Mutex<Vec<StoredGpuHealth>>> = Arc::new(Mutex::new(Vec::new()));
 
                 let stop_py = stop_flag.clone();
                 let py_out = py_buf.clone();
                 let async_out = async_buf.clone();
                 let py_l = py_lost.clone();
+                let py_e2 = py_errno2.clone();
                 let py_thread = std::thread::spawn(move || {
                     if !python_sample {
                         return;
@@ -729,6 +825,10 @@ fn main() -> Result<()> {
                             }
                             if l > 0 {
                                 *py_l.lock().unwrap() += l;
+                                let e = s.last_errno.get();
+                                if e != 0 {
+                                    *py_e2.lock().unwrap() = e;
+                                }
                             }
                         }
                         std::thread::sleep(Duration::from_millis(2));
@@ -766,7 +866,9 @@ fn main() -> Result<()> {
                     None
                 };
 
-                loop {
+                let mut child_status = early_status;
+                if child_status.is_none() {
+                  loop {
                     if let Some(md) = max_dur {
                         if t0.elapsed() >= md {
                             break;
@@ -816,14 +918,16 @@ fn main() -> Result<()> {
                             events.extend(batch.events);
                         }
                     }
-                    if let Ok(Some(_)) = child.try_wait() {
+                    if let Ok(Some(st)) = child.try_wait() {
+                        child_status = Some(st);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
+                  }
                 }
 
                 // If child is still alive, send final STOP so we flush GPU buffers cleanly
-                if child.try_wait()?.is_none() && agent_socket_path(child_pid).exists() {
+                if child_status.is_none() && agent_socket_path(child_pid).exists() {
                     let stop_req = CprofControlRequest {
                         command: CMD_STOP,
                         last_event_seq: last_seq,
@@ -844,7 +948,11 @@ fn main() -> Result<()> {
                         events.extend(fb.events);
                     }
                 }
-                let _ = child.wait();
+                let final_st = match child_status {
+                    Some(st) => st,
+                    None => child.wait()?,
+                };
+                let exit_code = exit_status_code(final_st);
 
                 stop_flag.store(true, Ordering::Release);
                 let _ = py_thread.join();
@@ -865,9 +973,14 @@ fn main() -> Result<()> {
                 store.insert_python_samples(&pv)?;
                 let av = async_buf.lock().unwrap().clone();
                 store.insert_async_samples(&av)?;
-                let raw_names: Vec<String> = strings.iter().map(|(_, s)| s.clone()).collect();
-                let triton_res: Vec<TritonSourceInfo> = resolve_triton_kernels(
-                    &raw_names,
+                let mut str_map_by_pid: HashMap<u32, HashMap<u32, String>> = HashMap::new();
+                let m = str_map_by_pid.entry(child_pid).or_default();
+                for (id, text) in &strings {
+                    m.insert(*id, text.clone());
+                }
+                let triton_pairs = collect_triton_pairs(&events, &str_map_by_pid);
+                let triton_res: Vec<TritonSourceInfo> = resolve_triton_variants(
+                    &triton_pairs,
                     &default_triton_cache_dirs(),
                     &default_inductor_cache_dirs(),
                 )
@@ -891,9 +1004,40 @@ fn main() -> Result<()> {
                     .filter(|e| e.kind == EVENT_SYNC && e.stack_id != 0)
                     .count() as u64;
 
-                CaptureSummary {
+                store.set_meta("child_exit_code", &exit_code.to_string())?;
+                let mut run_warnings = Vec::new();
+                let mut py_degraded = false;
+                if exit_code != 0 {
+                    run_warnings.push(format!("TARGET_EXITED_NONZERO: child exited with code {}", exit_code));
+                }
+                if python_sample {
+                    store.set_meta("python_sample_requested", "1")?;
+                    let pe = *py_errno2.lock().unwrap();
+                    if let Some(msg) = format_python_sample_error(pe, pv.len(), lp) {
+                        store.set_meta("python_sample_error", &msg)?;
+                        run_warnings.push(msg);
+                        py_degraded = true;
+                    }
+                }
+                if events.is_empty() && pv.is_empty() {
+                    run_warnings.push("NO_EVENTS_CAPTURED: 0 GPU events and 0 Python samples captured".to_string());
+                }
+                let run_verdict = if exit_code != 0 {
+                    QualityVerdict::Invalid
+                } else if dropped > 0 || py_degraded || (events.is_empty() && pv.is_empty()) {
+                    QualityVerdict::Degraded
+                } else {
+                    QualityVerdict::Clean
+                };
+
+                let sum = CaptureSummary {
                     schema_version: SCHEMA_VERSION.to_string(),
-                    status: "completed".to_string(),
+                    status: if exit_code != 0 {
+                        "target_failed".to_string()
+                    } else {
+                        "completed".to_string()
+                    },
+                    child_exit_code: Some(exit_code),
                     trace_path: out.display().to_string(),
                     mode: mode_name(parsed_mode).to_string(),
                     pids: vec![child_pid],
@@ -915,19 +1059,19 @@ fn main() -> Result<()> {
                     },
                     trigger_pid: if trigger_fired { Some(trigger_pid_u32) } else { None },
                     quality: QualityReport {
-                        verdict: if dropped > 0 {
-                            QualityVerdict::Degraded
-                        } else {
-                            QualityVerdict::Clean
-                        },
+                        verdict: run_verdict,
                         dropped_events: dropped,
                         lost_python_samples: lp,
                         clock_inverted_pairs: 0,
-                        warnings: Vec::new(),
+                        warnings: run_warnings,
                     },
-                }
+                };
+                (sum, exit_code)
             };
             println!("{}", serde_json::to_string_pretty(&summary)?);
+            if final_exit_code != 0 {
+                std::process::exit(final_exit_code);
+            }
         }
         Commands::Attach {
             mut pid,
