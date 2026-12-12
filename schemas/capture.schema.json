@@ -51,6 +51,12 @@
     "mode": {
       "type": "string"
     },
+    "pid_statuses": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/PidCaptureStatus"
+      }
+    },
     "pids": {
       "type": "array",
       "items": {
@@ -120,6 +126,41 @@
     }
   },
   "definitions": {
+    "PidCaptureStatus": {
+      "type": "object",
+      "required": [
+        "gpu_events",
+        "pid",
+        "python_samples",
+        "state"
+      ],
+      "properties": {
+        "gpu_events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "python_samples": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "state": {
+          "type": "string"
+        }
+      }
+    },
     "QualityReport": {
       "type": "object",
       "required": [

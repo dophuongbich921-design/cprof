@@ -449,15 +449,12 @@ public:
         uint64_t now = rec.end_ns > 0 ? rec.end_ns : monotonic_ns();
         check_shm_peer_trigger(now);
 
-        if (mode == CPROF_MODE_TRIGGER_RING && trigger_frozen.load(std::memory_order_acquire)) {
-            return;
-        }
-
         std::lock_guard<std::mutex> g(buf_mu);
         if (mode == CPROF_MODE_TRIGGER_RING && trigger_fired.load(std::memory_order_acquire)) {
             uint64_t t_ts = trigger_ts_ns.load(std::memory_order_acquire);
-            if (now > t_ts + trigger_post_ns) {
-                trigger_frozen.store(true, std::memory_order_release);
+            // Filter strictly by THIS record timestamp, never freezing globally before CUPTI flush!
+            // Late-delivered GPU kernels inside [t_ts - pre_ns, t_ts + post_ns] are always preserved.
+            if (rec.start_ns > t_ts + trigger_post_ns) {
                 return;
             }
         }
@@ -1075,6 +1072,8 @@ bool arm_capture(AgentState& a, const CprofControlRequest& req, std::string& err
 void stop_capture(AgentState& a) {
     if (!a.armed.load(std::memory_order_acquire)) return;
 
+    a.check_shm_peer_trigger(monotonic_ns());
+
     a.gate_graph_launches.store(true, std::memory_order_release);
     uint64_t wait_start = monotonic_ns();
     while (a.inflight_graph_launches.load(std::memory_order_acquire) > 0 &&
@@ -1304,9 +1303,96 @@ void control_thread_main() {
     }
 }
 
+void write_exit_dump_if_configured(AgentState& a) {
+    const char* dump_dir = std::getenv("CPROF_EXIT_DUMP_DIR");
+    if (!dump_dir || dump_dir[0] == '\0') return;
+    if (!a.armed.load(std::memory_order_acquire)) return;
+
+    stop_capture(a);
+
+    std::vector<uint8_t> str_bytes;
+    uint32_t num_strings = a.interner.export_since(0, str_bytes);
+
+    std::vector<CprofGraphNodeRecord> out_nodes;
+    {
+        std::lock_guard<std::mutex> g(a.graph_mu);
+        out_nodes = a.graph_nodes;
+    }
+
+    std::vector<CprofEventRecord> out_events;
+    uint64_t total_ev = 0;
+    uint64_t dropped = 0;
+    uint64_t win_start = 0;
+    uint64_t win_end = 0;
+    {
+        std::lock_guard<std::mutex> g(a.buf_mu);
+        total_ev = a.next_seq > 0 ? (a.next_seq - 1) : 0;
+        dropped = a.dropped_events;
+        win_start = a.window_start_ns;
+        win_end = a.window_end_ns > 0 ? a.window_end_ns : monotonic_ns();
+        if (!a.ring.empty() && total_ev > 0) {
+            uint64_t oldest_seq = (total_ev > a.capacity) ? (total_ev - a.capacity + 1) : 1;
+            bool filter_window = (a.mode == CPROF_MODE_TRIGGER_RING && a.trigger_fired.load(std::memory_order_acquire));
+            uint64_t t_ts = a.trigger_ts_ns.load(std::memory_order_acquire);
+            uint64_t lo = (t_ts > a.trigger_pre_ns) ? (t_ts - a.trigger_pre_ns) : 0;
+            uint64_t hi = t_ts + a.trigger_post_ns;
+            for (uint64_t s = oldest_seq; s <= total_ev; ++s) {
+                const auto& ev = a.ring[(s - 1) % a.capacity];
+                if (ev.seq != s) continue;
+                if (filter_window) {
+                    uint64_t ev_end = ev.end_ns > 0 ? ev.end_ns : ev.start_ns;
+                    if (ev_end < lo || ev.start_ns > hi) continue;
+                }
+                out_events.push_back(ev);
+            }
+        }
+    }
+
+    CprofControlResponse resp{};
+    std::memcpy(resp.magic, CPROF_ABI_MAGIC, 8);
+    resp.version = CPROF_ABI_VERSION;
+    resp.status = 0;
+    resp.pid = static_cast<uint32_t>(getpid());
+    resp.cuda_major = 12;
+    resp.armed = 0;
+    resp.trigger_fired = a.trigger_fired.load(std::memory_order_acquire) ? 1 : 0;
+    resp.trigger_kind = a.trigger_kind.load(std::memory_order_acquire);
+    resp.trigger_pid = a.trigger_pid.load(std::memory_order_acquire);
+    resp.trigger_ts_ns = a.trigger_ts_ns.load(std::memory_order_acquire);
+    resp.total_events = total_ev;
+    resp.dropped_events = dropped;
+    resp.num_strings = num_strings;
+    resp.num_graph_nodes = static_cast<uint32_t>(out_nodes.size());
+    resp.num_events = static_cast<uint32_t>(out_events.size());
+    resp.total_string_bytes = static_cast<uint32_t>(str_bytes.size());
+    resp.window_start_ns = win_start;
+    resp.window_end_ns = win_end;
+
+    std::string tmp_path = std::string(dump_dir) + "/pid-" + std::to_string(resp.pid) + ".tmp";
+    std::string final_path = std::string(dump_dir) + "/pid-" + std::to_string(resp.pid) + ".cprof.bin";
+    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    auto write_all = [fd](const void* p, size_t n) {
+        const uint8_t* b = static_cast<const uint8_t*>(p);
+        size_t off = 0;
+        while (off < n) {
+            ssize_t w = write(fd, b + off, n - off);
+            if (w <= 0) break;
+            off += static_cast<size_t>(w);
+        }
+    };
+    write_all(&resp, sizeof(resp));
+    if (!str_bytes.empty()) write_all(str_bytes.data(), str_bytes.size());
+    if (!out_nodes.empty()) write_all(out_nodes.data(), out_nodes.size() * sizeof(CprofGraphNodeRecord));
+    if (!out_events.empty()) write_all(out_events.data(), out_events.size() * sizeof(CprofEventRecord));
+    close(fd);
+    rename(tmp_path.c_str(), final_path.c_str());
+}
+
 void on_process_exit() {
     auto& a = agent();
     if (getpid() != a.owner_pid) return;
+    write_exit_dump_if_configured(a);
     if (!a.sock_path.empty()) {
         unlink(a.sock_path.c_str());
     }

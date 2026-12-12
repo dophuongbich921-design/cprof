@@ -246,3 +246,28 @@ pub fn discover_processes(root_pid: Option<u32>) -> DiscoverReport {
         warnings: Vec::new(),
     }
 }
+
+pub fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for entry in rd.flatten() {
+            if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() {
+                if let Some(ppid) = read_ppid(pid) {
+                    children.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_pid];
+    while let Some(p) = stack.pop() {
+        if visited.insert(p) {
+            if let Some(ch) = children.get(&p) {
+                stack.extend(ch.iter().copied());
+            }
+        }
+    }
+    let mut out: Vec<u32> = visited.into_iter().collect();
+    out.sort_unstable();
+    out
+}

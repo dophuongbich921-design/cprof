@@ -231,6 +231,12 @@
             "$ref": "#/definitions/SyncFinding"
           }
         },
+        "peer_overlapping_syncs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "pid": {
           "type": "integer",
           "format": "uint32",
@@ -305,6 +311,7 @@
         "graph_id",
         "p50_us",
         "p95_us",
+        "pid",
         "replay_count",
         "top_captured_nodes",
         "total_ms"
@@ -332,6 +339,11 @@
         "p95_us": {
           "type": "number",
           "format": "double"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
         },
         "replay_count": {
           "type": "integer",

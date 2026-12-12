@@ -164,35 +164,21 @@ pub fn trigger_kind_name(kind: u32) -> &'static str {
     }
 }
 
-pub fn send_request(pid: u32, req: &CprofControlRequest) -> Result<SnapshotBatch> {
-    let sock = agent_socket_path(pid);
-    let mut stream = UnixStream::connect(&sock)
-        .with_context(|| format!("cannot connect to cprof agent socket {}", sock.display()))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
-    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
 
-    let req_bytes = unsafe {
-        std::slice::from_raw_parts(
-            req as *const CprofControlRequest as *const u8,
-            std::mem::size_of::<CprofControlRequest>(),
-        )
-    };
-    stream.write_all(req_bytes)?;
-
+pub fn decode_snapshot_reader<R: Read>(mut reader: R, fallback_pid: u32) -> Result<SnapshotBatch> {
     let mut resp_bytes = vec![0u8; std::mem::size_of::<CprofControlResponse>()];
-    stream.read_exact(&mut resp_bytes)?;
+    reader.read_exact(&mut resp_bytes)?;
     let resp: CprofControlResponse =
         unsafe { std::ptr::read_unaligned(resp_bytes.as_ptr() as *const CprofControlResponse) };
 
     if &resp.magic[..7] != &CPROF_ABI_MAGIC[..7] || resp.version != CPROF_ABI_VERSION {
-        bail!("protocol version mismatch from cprof agent on pid {}", pid);
+        bail!("protocol version mismatch from cprof agent on pid {}", fallback_pid);
     }
 
-    // Read interned strings payload
     let mut strings = Vec::with_capacity(resp.num_strings as usize);
     if resp.total_string_bytes > 0 {
         let mut sbuf = vec![0u8; resp.total_string_bytes as usize];
-        stream.read_exact(&mut sbuf)?;
+        reader.read_exact(&mut sbuf)?;
         let mut off = 0usize;
         while off + 8 <= sbuf.len() {
             let id = u32::from_ne_bytes(sbuf[off..off + 4].try_into().unwrap());
@@ -207,12 +193,11 @@ pub fn send_request(pid: u32, req: &CprofControlRequest) -> Result<SnapshotBatch
         }
     }
 
-    // Read graph capture nodes payload
     let mut graph_nodes = Vec::with_capacity(resp.num_graph_nodes as usize);
     if resp.num_graph_nodes > 0 {
         let nbytes = (resp.num_graph_nodes as usize) * std::mem::size_of::<RawGraphNodeRecord>();
         let mut gbuf = vec![0u8; nbytes];
-        stream.read_exact(&mut gbuf)?;
+        reader.read_exact(&mut gbuf)?;
         for chunk in gbuf.chunks_exact(std::mem::size_of::<RawGraphNodeRecord>()) {
             let raw: RawGraphNodeRecord =
                 unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const RawGraphNodeRecord) };
@@ -231,12 +216,11 @@ pub fn send_request(pid: u32, req: &CprofControlRequest) -> Result<SnapshotBatch
         }
     }
 
-    // Read compact 128-byte event records payload
     let mut events = Vec::with_capacity(resp.num_events as usize);
     if resp.num_events > 0 {
         let ebytes = (resp.num_events as usize) * std::mem::size_of::<RawEventRecord>();
         let mut ebuf = vec![0u8; ebytes];
-        stream.read_exact(&mut ebuf)?;
+        reader.read_exact(&mut ebuf)?;
         for chunk in ebuf.chunks_exact(std::mem::size_of::<RawEventRecord>()) {
             let raw: RawEventRecord =
                 unsafe { std::ptr::read_unaligned(chunk.as_ptr() as *const RawEventRecord) };
@@ -277,6 +261,28 @@ pub fn send_request(pid: u32, req: &CprofControlRequest) -> Result<SnapshotBatch
         graph_nodes,
         events,
     })
+}
+
+pub fn read_snapshot_file(path: &std::path::Path) -> Result<SnapshotBatch> {
+    let f = std::fs::File::open(path)?;
+    decode_snapshot_reader(std::io::BufReader::new(f), 0)
+}
+
+pub fn send_request(pid: u32, req: &CprofControlRequest) -> Result<SnapshotBatch> {
+    let sock = agent_socket_path(pid);
+    let mut stream = UnixStream::connect(&sock)
+        .with_context(|| format!("cannot connect to cprof agent socket {}", sock.display()))?;
+    stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+
+    let req_bytes = unsafe {
+        std::slice::from_raw_parts(
+            req as *const CprofControlRequest as *const u8,
+            std::mem::size_of::<CprofControlRequest>(),
+        )
+    };
+    stream.write_all(req_bytes)?;
+    decode_snapshot_reader(stream, pid)
 }
 
 pub fn response_message(resp: &CprofControlResponse) -> String {

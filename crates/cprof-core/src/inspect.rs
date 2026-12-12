@@ -89,47 +89,66 @@ pub fn detect_steps(
     events: &[StoredEvent],
     strings: &HashMap<(u32, u32), (String, String)>,
 ) -> (StepSummary, Vec<f64>) {
-    // Method 1: Graph traces or cudaGraphLaunch
-    let mut graph_starts: Vec<u64> = events
-        .iter()
-        .filter(|e| {
-            e.kind == EVENT_GRAPH_TRACE
-                || (e.kind == EVENT_CUDA_API
-                    && strings
-                        .get(&(e.pid, e.name_id))
-                        .map(|(_, d)| d.contains("cudaGraphLaunch"))
-                        .unwrap_or(false))
-        })
-        .map(|e| e.start_ns)
-        .collect();
-    graph_starts.sort_unstable();
-    if graph_starts.len() >= 4 {
-        let mut step_ms: Vec<f64> = graph_starts
+    // Method 1: Per-PID CUDA Graph replays (NEVER pool timestamps across different PIDs!)
+    let mut graph_by_pid: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+    for e in events {
+        if e.kind == EVENT_GRAPH_TRACE
+            || (e.kind == EVENT_CUDA_API
+                && strings
+                    .get(&(e.pid, e.name_id))
+                    .map(|(_, d)| d.contains("cudaGraphLaunch"))
+                    .unwrap_or(false))
+        {
+            graph_by_pid.entry(e.pid).or_default().push(e.start_ns);
+        }
+    }
+    let multi_pid = graph_by_pid.len() > 1;
+    let mut best_graph: Option<(u32, Vec<f64>)> = None;
+    for (pid, mut starts) in graph_by_pid {
+        if starts.len() < 4 {
+            continue;
+        }
+        starts.sort_unstable();
+        let step_ms: Vec<f64> = starts
             .windows(2)
             .map(|w| (w[1].saturating_sub(w[0])) as f64 / 1e6)
             .filter(|&d| d > 0.01)
             .collect();
         if step_ms.len() >= 3 {
-            let summary = summarize_steps("cuda_graph_replay", &mut step_ms);
-            return (summary, step_ms);
+            let replace = best_graph
+                .as_ref()
+                .map(|(_, prev)| step_ms.len() > prev.len())
+                .unwrap_or(true);
+            if replace {
+                best_graph = Some((pid, step_ms));
+            }
         }
     }
+    if let Some((pid, mut step_ms)) = best_graph {
+        let method = if multi_pid {
+            format!("cuda_graph_replay(pid={})", pid)
+        } else {
+            "cuda_graph_replay".to_string()
+        };
+        let summary = summarize_steps(&method, &mut step_ms);
+        return (summary, step_ms);
+    }
 
-    // Method 2: Repeating sync boundary or top-duration periodic kernel anchor
-    let mut by_kernel: HashMap<String, Vec<u64>> = HashMap::new();
+    // Method 2: Per-PID repeating kernel motif anchor
+    let mut by_pid_kernel: HashMap<(u32, String), Vec<u64>> = HashMap::new();
     for e in events.iter().filter(|e| e.kind == EVENT_KERNEL) {
         let name = strings
             .get(&(e.pid, e.name_id))
             .map(|(_, d)| d.clone())
             .unwrap_or_else(|| "<unknown>".to_string());
-        by_kernel.entry(name).or_default().push(e.start_ns);
+        by_pid_kernel.entry((e.pid, name)).or_default().push(e.start_ns);
     }
 
-    let mut best_name = String::new();
+    let mut best_label = String::new();
     let mut best_steps: Vec<f64> = Vec::new();
     let mut best_score = f64::MAX;
 
-    for (name, mut starts) in by_kernel {
+    for ((pid, name), mut starts) in by_pid_kernel {
         if starts.len() < 5 || starts.len() > 2000 {
             continue;
         }
@@ -137,7 +156,7 @@ pub fn detect_steps(
         let diffs: Vec<f64> = starts
             .windows(2)
             .map(|w| (w[1].saturating_sub(w[0])) as f64 / 1e6)
-            .filter(|&d| d >= 0.2) // >= 200us step boundary
+            .filter(|&d| d >= 0.2)
             .collect();
         if diffs.len() < 4 {
             continue;
@@ -150,15 +169,14 @@ pub fn detect_steps(
         let cv = var.sqrt() / mean;
         if cv < 0.6 && cv < best_score {
             best_score = cv;
-            best_name = name;
+            best_label = format!("kernel_motif(pid={}):{}", pid, name.chars().take(48).collect::<String>());
             best_steps = diffs;
         }
     }
 
     if !best_steps.is_empty() {
         let mut s = best_steps.clone();
-        let method = format!("kernel_motif:{}", best_name.chars().take(48).collect::<String>());
-        let summary = summarize_steps(&method, &mut s);
+        let summary = summarize_steps(&best_label, &mut s);
         return (summary, best_steps);
     }
 
@@ -241,20 +259,33 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         .get_meta("child_exit_code")
         .and_then(|v| v.parse::<i32>().ok());
     let target_failed = child_exit_code.map(|c| c != 0).unwrap_or(false);
+    let persisted_verdict = store.get_meta("capture_verdict");
+    let persisted_warnings: Vec<String> = store
+        .get_meta("capture_warnings_json")
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
 
     let mut clock_inverted = 0u64;
     let mut warnings = Vec::new();
+    for pw in persisted_warnings {
+        if !warnings.contains(&pw) {
+            warnings.push(pw);
+        }
+    }
     if target_failed {
-        warnings.push(format!(
+        let msg = format!(
             "TARGET_EXITED_NONZERO: child exited with code {}",
             child_exit_code.unwrap_or(-1)
-        ));
+        );
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
     }
     if dropped_events > 0 {
         warnings.push(format!("DROPPED_EVENTS: {} GPU records dropped; increase --capacity", dropped_events));
     }
     if let Some(ref pe) = py_error {
-        if !pe.is_empty() {
+        if !pe.is_empty() && !warnings.contains(pe) {
             warnings.push(pe.clone());
         }
     } else if py_requested && py_samples.is_empty() {
@@ -298,10 +329,10 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
     let mut sync_events_raw: Vec<(&StoredEvent, String, Option<String>)> = Vec::new();
     let mut total_sync_ns = 0u64;
 
-    // Graph replay durations
-    let mut graph_replays: HashMap<u32, Vec<f64>> = HashMap::new();
-    // Group per-kernel graph replays by (graph_id, correlation_id) -> (min_start, max_end)
-    let mut graph_corr_bounds: HashMap<(u32, u32), (u64, u64)> = HashMap::new();
+    // Graph replay durations strictly isolated per (pid, graph_id)
+    let mut graph_replays: BTreeMap<(u32, u32), Vec<f64>> = BTreeMap::new();
+    // Group per-kernel graph replays by (pid, graph_id, correlation_id) -> (min_start, max_end)
+    let mut graph_corr_bounds: HashMap<(u32, u32, u32), (u64, u64)> = HashMap::new();
 
     for ev in &events {
         if ev.start_ns == 0 && ev.end_ns == 0 {
@@ -357,7 +388,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
                 }
                 if ev.graph_id != 0 {
                     let b = graph_corr_bounds
-                        .entry((ev.graph_id, ev.correlation_id))
+                        .entry((ev.pid, ev.graph_id, ev.correlation_id))
                         .or_insert((ev.start_ns, end));
                     b.0 = b.0.min(ev.start_ns);
                     b.1 = b.1.max(end);
@@ -382,7 +413,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
                 all_gpu_intervals.push((ev.start_ns, end));
                 compute_intervals.push((ev.start_ns, end));
                 let dur_us = (end - ev.start_ns) as f64 / 1000.0;
-                graph_replays.entry(ev.graph_id).or_default().push(dur_us);
+                graph_replays.entry((ev.pid, ev.graph_id)).or_default().push(dur_us);
                 by_dev_gpu
                     .entry((ev.pid, ev.device_id))
                     .or_default()
@@ -422,9 +453,9 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         }
     }
 
-    for ((gid, _corr), (s, e)) in graph_corr_bounds {
+    for ((pid, gid, _corr), (s, e)) in graph_corr_bounds {
         graph_replays
-            .entry(gid)
+            .entry((pid, gid))
             .or_default()
             .push((e.saturating_sub(s)) as f64 / 1000.0);
     }
@@ -547,24 +578,22 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         .collect();
     syncs.sort_by(|a, b| b.total_ms.partial_cmp(&a.total_ms).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Build Capture-Time CUDA Graph Summaries
-    let mut nodes_by_gid: BTreeMap<u32, Vec<&StoredGraphNode>> = BTreeMap::new();
-    let mut nodes_by_cap: BTreeMap<u64, Vec<&StoredGraphNode>> = BTreeMap::new();
+    // Build Capture-Time CUDA Graph Summaries strictly isolated per (pid, graph_id)
+    let mut nodes_by_gid: BTreeMap<(u32, u32), Vec<&StoredGraphNode>> = BTreeMap::new();
+    let mut nodes_by_cap: BTreeMap<(u32, u64), Vec<&StoredGraphNode>> = BTreeMap::new();
     for n in &graph_nodes {
         if n.graph_id != 0 {
-            nodes_by_gid.entry(n.graph_id).or_default().push(n);
+            nodes_by_gid.entry((n.pid, n.graph_id)).or_default().push(n);
         } else {
-            nodes_by_cap.entry(n.capture_id).or_default().push(n);
+            nodes_by_cap.entry((n.pid, n.capture_id)).or_default().push(n);
         }
     }
 
     let mut graphs: Vec<GraphSummary> = Vec::new();
-    let mut seen_gids = std::collections::HashSet::new();
-    for (gid, mut durs) in graph_replays {
-        seen_gids.insert(gid);
+    for ((pid, gid), mut durs) in graph_replays {
         durs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let total_ms = durs.iter().sum::<f64>() / 1000.0;
-        let nodes = nodes_by_gid.get(&gid).cloned().unwrap_or_default();
+        let nodes = nodes_by_gid.get(&(pid, gid)).cloned().unwrap_or_default();
         let cap_id = nodes.first().map(|n| n.capture_id).unwrap_or(0);
         let top_nodes = nodes
             .iter()
@@ -585,6 +614,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             })
             .collect();
         graphs.push(GraphSummary {
+            pid,
             graph_id: gid,
             capture_id: cap_id,
             replay_count: durs.len() as u64,
@@ -595,8 +625,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             top_captured_nodes: top_nodes,
         });
     }
-    // Include captured graphs even if not replayed during the window
-    for (cap_id, nodes) in nodes_by_cap {
+    for ((pid, cap_id), nodes) in nodes_by_cap {
         let top_nodes = nodes
             .iter()
             .take(12)
@@ -616,6 +645,7 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             })
             .collect();
         graphs.push(GraphSummary {
+            pid,
             graph_id: 0,
             capture_id: cap_id,
             replay_count: 0,
@@ -658,26 +688,35 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         .enumerate()
         .map(|(i, (dur, pid, dev, s, e, prev, next))| {
             let mut ov_syncs = Vec::new();
+            let mut peer_syncs: HashMap<String, u64> = HashMap::new();
             for (sev, api, stack) in &sync_events_raw {
                 if sev.end_ns >= s && sev.start_ns <= e {
-                    ov_syncs.push(SyncFinding {
-                        api_name: api.clone(),
-                        count: 1,
-                        total_ms: round3((sev.end_ns.saturating_sub(sev.start_ns)) as f64 / 1e6),
-                        max_ms: round3((sev.end_ns.saturating_sub(sev.start_ns)) as f64 / 1e6),
-                        pageable_count: if (sev.flags & (FLAG_PAGEABLE_SRC | FLAG_PAGEABLE_DST)) != 0 {
-                            1
-                        } else {
-                            0
-                        },
-                        bytes_total: sev.bytes,
-                        python_stack: stack.clone(),
-                    });
+                    if sev.pid == pid {
+                        ov_syncs.push(SyncFinding {
+                            api_name: api.clone(),
+                            count: 1,
+                            total_ms: round3((sev.end_ns.saturating_sub(sev.start_ns)) as f64 / 1e6),
+                            max_ms: round3((sev.end_ns.saturating_sub(sev.start_ns)) as f64 / 1e6),
+                            pageable_count: if (sev.flags & (FLAG_PAGEABLE_SRC | FLAG_PAGEABLE_DST)) != 0 {
+                                1
+                            } else {
+                                0
+                            },
+                            bytes_total: sev.bytes,
+                            python_stack: stack.clone(),
+                        });
+                    } else {
+                        let label = match stack {
+                            Some(st) => format!("pid={} {} ({})", sev.pid, api, st),
+                            None => format!("pid={} {}", sev.pid, api),
+                        };
+                        *peer_syncs.entry(label).or_insert(0) += 1;
+                    }
                 }
             }
             let mut py_counts: HashMap<String, u64> = HashMap::new();
             for ps in &py_samples {
-                if ps.timestamp_ns >= s && ps.timestamp_ns <= e {
+                if ps.pid == pid && ps.timestamp_ns >= s && ps.timestamp_ns <= e {
                     *py_counts.entry(ps.stack.clone()).or_insert(0) += 1;
                 }
             }
@@ -685,13 +724,15 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             py_vec.sort_by(|a, b| b.1.cmp(&a.1));
             let mut async_counts: HashMap<String, u64> = HashMap::new();
             for asum in &async_samples {
-                if asum.timestamp_ns >= s && asum.timestamp_ns <= e {
+                if asum.pid == pid && asum.timestamp_ns >= s && asum.timestamp_ns <= e {
                     let label = format!("Task({})[{}]: {}", asum.task_name, asum.state, asum.coro_stack);
                     *async_counts.entry(label).or_insert(0) += 1;
                 }
             }
             let mut async_vec: Vec<(String, u64)> = async_counts.into_iter().collect();
             async_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            let mut peer_vec: Vec<(String, u64)> = peer_syncs.into_iter().collect();
+            peer_vec.sort_by(|a, b| b.1.cmp(&a.1));
             GapSummary {
                 rank: i + 1,
                 pid,
@@ -704,6 +745,11 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
                 overlapping_syncs: ov_syncs.into_iter().take(5).collect(),
                 overlapping_python_top_frames: py_vec.into_iter().take(5).map(|(f, _)| f).collect(),
                 overlapping_async_tasks: async_vec.into_iter().take(5).map(|(f, _)| f).collect(),
+                peer_overlapping_syncs: peer_vec
+                    .into_iter()
+                    .take(3)
+                    .map(|(lbl, cnt)| format!("{} x{}", lbl, cnt))
+                    .collect(),
             }
         })
         .collect();
@@ -869,9 +915,16 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
     }
 
     let py_degraded = py_error.is_some() || (py_requested && py_samples.is_empty());
-    let verdict = if target_failed {
+    let persisted_invalid = persisted_verdict.as_deref() == Some("invalid");
+    let persisted_degraded = persisted_verdict.as_deref() == Some("degraded");
+    let verdict = if target_failed || persisted_invalid {
         QualityVerdict::Invalid
-    } else if dropped_events > 0 || clock_inverted > 0 || py_degraded {
+    } else if dropped_events > 0
+        || clock_inverted > 0
+        || py_degraded
+        || persisted_degraded
+        || (events.is_empty() && py_samples.is_empty())
+    {
         QualityVerdict::Degraded
     } else {
         QualityVerdict::Clean
@@ -958,6 +1011,15 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
             } else if !report.top_kernels.is_empty() {
                 report.top_kernels.pop();
                 trimmed = true;
+            } else if !report.graphs.is_empty() {
+                report.graphs.pop();
+                trimmed = true;
+            } else if !report.top_syncs.is_empty() {
+                report.top_syncs.pop();
+                trimmed = true;
+            } else if report.top_anomalies.len() > 1 {
+                report.top_anomalies.pop();
+                trimmed = true;
             }
             if !trimmed {
                 break;
@@ -967,4 +1029,68 @@ pub fn inspect_trace(trace_path: &str, opts: &InspectOptions) -> Result<InspectR
         }
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ev(pid: u32, seq: u64, kind: u32, s: u64, e: u64, name_id: u32, stack_id: u32, corr: u32, gid: u32) -> StoredEvent {
+        StoredEvent {
+            pid, seq, kind, start_ns: s, end_ns: e, tid: pid, device_id: 0, context_id: 1, stream_id: 1,
+            correlation_id: corr, name_id, stack_id, graph_id: gid, graph_node_id: 0, flags: 0, bytes: 0,
+            grid: [1,1,1], block: [128,1,1], registers_per_thread: 32, copy_kind: 0, src_mem_kind: 0,
+            dst_mem_kind: 0, static_shared_mem: 0, dynamic_shared_mem: 0, local_mem_per_thread: 0, api_cbid: 0,
+        }
+    }
+
+    #[test]
+    fn isolates_graphs_steps_and_gaps_across_pids() {
+        let tmp = std::env::temp_dir().join(format!("cprof_multipid_iso_{}.db", std::process::id()));
+        let mut store = TraceStore::create(&tmp).unwrap();
+        store.insert_strings(100, &[(1, "sin_k".into()), (2, "cudaGraphLaunch".into()), (3, "cudaDeviceSynchronize".into()), (4, "ranks.py:34:sync_only_rank_zero".into())]).unwrap();
+        store.insert_strings(200, &[(1, "cos_k".into()), (2, "add_k".into()), (3, "cudaGraphLaunch".into()), (4, "cudaDeviceSynchronize".into()), (5, "ranks.py:80:rank1_bubble".into())]).unwrap();
+
+        // Both PIDs have graph_id=2, capture_id=1, overlapping correlation_ids 1..=6!
+        store.insert_graph_nodes(&[
+            StoredGraphNode { pid: 100, capture_id: 1, graph_exec_ptr: 1, graph_id: 2, node_index: 0, name_id: 1, stack_id: 0, grid: [1,1,1], block: [128,1,1], stream_id: 1 },
+            StoredGraphNode { pid: 200, capture_id: 1, graph_exec_ptr: 1, graph_id: 2, node_index: 0, name_id: 1, stack_id: 0, grid: [1,1,1], block: [128,1,1], stream_id: 1 },
+            StoredGraphNode { pid: 200, capture_id: 1, graph_exec_ptr: 1, graph_id: 2, node_index: 1, name_id: 2, stack_id: 0, grid: [1,1,1], block: [128,1,1], stream_id: 1 },
+        ]).unwrap();
+
+        let mut evs = Vec::new();
+        for i in 1..=6u64 {
+            let t0 = i * 10_000_000;
+            evs.push(mk_ev(100, i * 2 - 1, EVENT_CUDA_API, t0, t0 + 10_000, 2, 0, i as u32, 0));
+            evs.push(mk_ev(100, i * 2, EVENT_KERNEL, t0 + 20_000, t0 + 200_000, 1, 0, i as u32, 2));
+            // Rank 1 runs 50ms bubble between step 3 and step 4
+            let t1 = if i >= 4 { i * 10_000_000 + 50_000_000 } else { i * 10_000_000 + 500_000 };
+            evs.push(mk_ev(200, i * 2 - 1, EVENT_CUDA_API, t1, t1 + 10_000, 3, 0, i as u32, 0));
+            evs.push(mk_ev(200, i * 2, EVENT_KERNEL, t1 + 20_000, t1 + 300_000, 1, 0, i as u32, 2));
+        }
+        // During Rank 1 50ms bubble (30.8ms .. 90.5ms), Rank 0 calls sync_only_rank_zero 3x, Rank 1 calls rank1_bubble 1x
+        evs.push(mk_ev(100, 100, EVENT_SYNC, 45_000_000, 45_100_000, 3, 4, 99, 0));
+        evs.push(mk_ev(100, 101, EVENT_SYNC, 55_000_000, 55_100_000, 3, 4, 100, 0));
+        evs.push(mk_ev(200, 102, EVENT_SYNC, 31_000_000, 31_100_000, 4, 5, 101, 0));
+        store.insert_events(&evs).unwrap();
+
+        let rep = inspect_trace(tmp.to_str().unwrap(), &InspectOptions { level: "l1".into(), budget_tokens: 10000, ..Default::default() }).unwrap();
+        // Must have TWO separate GraphSummary entries (pid=100 with 1 node & 6 replays, pid=200 with 2 nodes & 6 replays)
+        assert_eq!(rep.graphs.len(), 2);
+        let g100 = rep.graphs.iter().find(|g| g.pid == 100).unwrap();
+        let g200 = rep.graphs.iter().find(|g| g.pid == 200).unwrap();
+        assert_eq!(g100.captured_node_count, 1);
+        assert_eq!(g100.replay_count, 6);
+        assert_eq!(g200.captured_node_count, 2);
+        assert_eq!(g200.replay_count, 6);
+        // Step count must be per-PID (5 intervals from 6 launches), NOT mixed across PIDs (11)!
+        assert_eq!(rep.steps.step_count, 5);
+        // Rank 1 largest gap must ONLY contain Rank 1 sync in overlapping_syncs, never Rank 0 sync!
+        let gap1 = &rep.top_gaps[0];
+        assert_eq!(gap1.pid, 200);
+        assert!(gap1.overlapping_syncs.iter().all(|s| !s.python_stack.as_deref().unwrap_or("").contains("sync_only_rank_zero")));
+        assert!(gap1.overlapping_syncs.iter().any(|s| s.python_stack.as_deref().unwrap_or("").contains("rank1_bubble")));
+        assert!(gap1.peer_overlapping_syncs.iter().any(|s| s.contains("pid=100")));
+        std::fs::remove_file(&tmp).ok();
+    }
 }

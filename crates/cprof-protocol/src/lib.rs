@@ -100,6 +100,8 @@ pub struct CaptureSummary {
     pub trace_path: String,
     pub mode: String,
     pub pids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pid_statuses: Vec<PidCaptureStatus>,
     pub duration_ms: f64,
     pub total_events: u64,
     pub unique_strings: u64,
@@ -150,6 +152,8 @@ pub struct GapSummary {
     pub overlapping_python_top_frames: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlapping_async_tasks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_overlapping_syncs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -165,6 +169,7 @@ pub struct SyncFinding {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GraphSummary {
+    pub pid: u32,
     pub graph_id: u32,
     pub capture_id: u64,
     pub replay_count: u64,
@@ -346,4 +351,14 @@ pub struct AsyncTaskHotspot {
     pub coro_stack: String,
     pub sample_count: u64,
     pub share_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PidCaptureStatus {
+    pub pid: u32,
+    pub state: String, // "captured" | "no_events" | "exited_early" | "no_agent_socket" | "arm_failed" | "python_only"
+    pub gpu_events: u64,
+    pub python_samples: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
