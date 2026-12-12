@@ -95,6 +95,10 @@ enum Commands {
         #[arg(long)]
         python_sample: bool,
 
+        /// External Python sampler frequency in Hz (10..=1000)
+        #[arg(long, default_value_t = 200)]
+        sample_hz: u32,
+
         /// Command and arguments to run (after `--`)
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -145,6 +149,10 @@ enum Commands {
         /// Also run external non-pausing CPython stack/GIL sampler
         #[arg(long)]
         python_sample: bool,
+
+        /// External Python sampler frequency in Hz (10..=1000)
+        #[arg(long, default_value_t = 200)]
+        sample_hz: u32,
     },
 
     /// Progressively inspect a .cprof.db trace (L0 -> L1 -> L2, token-budgeted)
@@ -303,6 +311,7 @@ struct AttachParams {
     pre_ms: f64,
     post_ms: f64,
     python_sample: bool,
+    sample_hz: u32,
     wait_for_exit_pid: Option<u32>,
 }
 
@@ -371,6 +380,7 @@ fn pid_alive(pid: u32) -> bool {
 
 fn spawn_python_sampler_thread(
     enabled: bool,
+    sample_hz: u32,
     stop_flag: Arc<AtomicBool>,
     target_pids: Arc<Mutex<BTreeSet<u32>>>,
     py_out: Arc<Mutex<Vec<StoredPythonSample>>>,
@@ -378,6 +388,9 @@ fn spawn_python_sampler_thread(
     py_lost: Arc<Mutex<u64>>,
     py_err_ref: Arc<Mutex<i32>>,
 ) -> std::thread::JoinHandle<()> {
+    let clamped_hz = sample_hz.clamp(10, 1000);
+    let sleep_us = 1_000_000u64 / (clamped_hz as u64);
+    let rescan_every = (clamped_hz / 20).max(1);
     std::thread::spawn(move || {
         if !enabled {
             return;
@@ -387,7 +400,7 @@ fn spawn_python_sampler_thread(
         let mut tick: u32 = 0;
 
         while !stop_flag.load(Ordering::Acquire) {
-            if tick % 10 == 0 {
+            if tick % rescan_every == 0 {
                 let desired: Vec<u32> = target_pids.lock().unwrap().iter().copied().collect();
                 for p in desired {
                     if samplers.contains_key(&p) {
@@ -422,7 +435,7 @@ fn spawn_python_sampler_thread(
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_micros(sleep_us));
         }
     })
 }
@@ -552,6 +565,7 @@ fn run_coordinated_capture(params: AttachParams) -> Result<CaptureSummary> {
     ));
     let py_thread = spawn_python_sampler_thread(
         params.python_sample,
+        params.sample_hz,
         stop_flag.clone(),
         shared_py_pids,
         py_samples_buf.clone(),
@@ -969,6 +983,7 @@ fn main() -> Result<()> {
             pre_ms,
             post_ms,
             python_sample,
+            sample_hz,
             command,
         } => {
             let agent_so = find_cupti_agent_so().context(
@@ -1074,6 +1089,7 @@ fn main() -> Result<()> {
             let shared_py_pids = Arc::new(Mutex::new(BTreeSet::from([child_pid])));
             let py_thread = spawn_python_sampler_thread(
                 python_sample,
+                sample_hz,
                 stop_flag.clone(),
                 shared_py_pids.clone(),
                 py_buf.clone(),
@@ -1113,7 +1129,8 @@ fn main() -> Result<()> {
 
             loop {
                 // 1. Dynamically discover the full descendant process tree (torchrun / vLLM / mp.spawn)
-                if last_tree_scan.elapsed() >= Duration::from_millis(25) {
+                let scan_interval = if t0.elapsed() < Duration::from_secs(3) { Duration::from_millis(25) } else { Duration::from_millis(100) };
+                if last_tree_scan.elapsed() >= scan_interval {
                     last_tree_scan = Instant::now();
                     let tree = descendant_pids(child_pid);
                     let mut newly_found = false;
@@ -1600,6 +1617,7 @@ fn main() -> Result<()> {
             pre_ms,
             post_ms,
             python_sample,
+            sample_hz,
         } => {
             let from_pid_tree = pid_tree.is_some() && pid.is_empty();
             if let Some(root) = pid_tree {
@@ -1626,6 +1644,7 @@ fn main() -> Result<()> {
                 pre_ms,
                 post_ms,
                 python_sample,
+                sample_hz,
                 wait_for_exit_pid: None,
             })?;
             println!("{}", serde_json::to_string_pretty(&summary)?);

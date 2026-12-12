@@ -247,7 +247,32 @@ pub fn discover_processes(root_pid: Option<u32>) -> DiscoverReport {
     }
 }
 
-pub fn descendant_pids(root_pid: u32) -> Vec<u32> {
+fn proc_children_supported() -> bool {
+    let self_pid = std::process::id();
+    Path::new(&format!("/proc/{}/task/{}/children", self_pid, self_pid)).exists()
+}
+
+fn direct_children_via_task(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    // Read EVERY thread under /proc/<pid>/task/*/children so children spawned by
+    // non-main threads (ThreadPoolExecutor, torch.multiprocessing helpers, etc.) are never missed!
+    let task_dir = format!("/proc/{}/task", pid);
+    if let Ok(rd) = fs::read_dir(&task_dir) {
+        for entry in rd.flatten() {
+            let children_path = entry.path().join("children");
+            if let Ok(text) = fs::read_to_string(children_path) {
+                for tok in text.split_whitespace() {
+                    if let Ok(cpid) = tok.parse::<u32>() {
+                        out.push(cpid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn descendant_pids_full_scan(root_pid: u32) -> Vec<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     if let Ok(rd) = fs::read_dir("/proc") {
         for entry in rd.flatten() {
@@ -270,4 +295,43 @@ pub fn descendant_pids(root_pid: u32) -> Vec<u32> {
     let mut out: Vec<u32> = visited.into_iter().collect();
     out.sort_unstable();
     out
+}
+
+pub fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    if !proc_children_supported() {
+        return descendant_pids_full_scan(root_pid);
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_pid];
+    while let Some(p) = stack.pop() {
+        if visited.insert(p) {
+            for cpid in direct_children_via_task(p) {
+                if !visited.contains(&cpid) {
+                    stack.push(cpid);
+                }
+            }
+        }
+    }
+    let mut out: Vec<u32> = visited.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descendant_pids_finds_spawned_child_via_task_children() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("2")
+            .spawn()
+            .expect("spawn sleep");
+        let cpid = child.id();
+        let tree = descendant_pids(std::process::id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(tree.contains(&std::process::id()));
+        assert!(tree.contains(&cpid), "expected child {} in {:?}", cpid, tree);
+    }
 }

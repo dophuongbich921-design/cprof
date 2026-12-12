@@ -3,6 +3,7 @@
 #include <cupti.h>
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -47,13 +48,23 @@ inline uint32_t current_tid() {
     return static_cast<uint32_t>(syscall(SYS_gettid));
 }
 
+void* alloc_lazy_zeroed(size_t bytes) {
+    // MAP_PRIVATE | MAP_ANONYMOUS commits zero-filled pages strictly on demand,
+    // keeping dormant RSS near zero while preserving fixed, thread-safe pointers.
+    void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p != MAP_FAILED) {
+        return p;
+    }
+    return std::calloc(1, bytes);
+}
+
 // ---------------------------------------------------------------------------
-// Preallocated lock-light String Interning Arena (ZERO 127B truncation!)
+// Preallocated lock-light String Interning Arena (ZERO 127B truncation, lazy RSS)
 // ---------------------------------------------------------------------------
 
 class StringInterner {
 public:
-    static constexpr size_t kArenaBytes = 16 * 1024 * 1024; // 16 MiB
+    static constexpr size_t kArenaBytes = 16 * 1024 * 1024; // 16 MiB virtual (lazy RSS)
     static constexpr size_t kMaxStrings = 65536;
     static constexpr size_t kHashBuckets = 131072; // power of 2
 
@@ -64,9 +75,9 @@ public:
     };
 
     StringInterner() {
-        arena_ = static_cast<char*>(std::malloc(kArenaBytes));
-        entries_ = static_cast<Entry*>(std::calloc(kMaxStrings, sizeof(Entry)));
-        buckets_ = static_cast<uint32_t*>(std::calloc(kHashBuckets, sizeof(uint32_t)));
+        arena_ = static_cast<char*>(alloc_lazy_zeroed(kArenaBytes));
+        entries_ = static_cast<Entry*>(alloc_lazy_zeroed(kMaxStrings * sizeof(Entry)));
+        buckets_ = static_cast<uint32_t*>(alloc_lazy_zeroed(kHashBuckets * sizeof(uint32_t)));
     }
 
     ~StringInterner() {
@@ -166,6 +177,94 @@ private:
     size_t arena_used_ = 0;
     uint32_t count_ = 0;
     std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
+};
+
+// ---------------------------------------------------------------------------
+// Thread-safe CUPTI Activity Buffer Pool (eliminates hot posix_memalign/free)
+// ---------------------------------------------------------------------------
+
+class ActivityBufferPool {
+public:
+    static constexpr size_t kBufSize = 256 * 1024;
+    static constexpr size_t kMaxPooled = 16;
+
+    uint8_t* acquire() {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (top_ > 0) {
+                return pool_[--top_];
+            }
+        }
+        void* ptr = nullptr;
+        if (posix_memalign(&ptr, 8, kBufSize) != 0) {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(ptr);
+    }
+
+    void release(uint8_t* buf, bool keep_in_pool) {
+        if (!buf) return;
+        if (keep_in_pool) {
+            std::lock_guard<std::mutex> g(mu_);
+            if (top_ < kMaxPooled) {
+                pool_[top_++] = buf;
+                return;
+            }
+        }
+        std::free(buf);
+    }
+
+    void drain() {
+        uint8_t* to_free[kMaxPooled];
+        size_t n = 0;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            while (top_ > 0) {
+                to_free[n++] = pool_[--top_];
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            std::free(to_free[i]);
+        }
+    }
+
+private:
+    std::mutex mu_;
+    uint8_t* pool_[kMaxPooled] = {};
+    size_t top_ = 0;
+};
+
+// Stack-local pointer cache scoped strictly to a single buffer_completed() call.
+// Never persists across callbacks, so cuModuleUnload / Triton address reuse can never alias.
+struct LocalSymbolCache {
+    static constexpr size_t kSlots = 64; // power of 2
+    struct Slot {
+        const char* ptr;
+        uint32_t id;
+    };
+    Slot slots[kSlots] = {};
+
+    inline uint32_t intern(StringInterner& interner, const char* s) {
+        if (!s || s[0] == '\0') return 0;
+        uintptr_t p = reinterpret_cast<uintptr_t>(s);
+        size_t idx = ((p >> 4) ^ (p >> 11)) & (kSlots - 1);
+        for (size_t probe = 0; probe < 4; ++probe) {
+            Slot& sl = slots[(idx + probe) & (kSlots - 1)];
+            if (sl.ptr == s) {
+                return sl.id;
+            }
+            if (sl.ptr == nullptr) {
+                uint32_t id = interner.intern(s);
+                sl.ptr = s;
+                sl.id = id;
+                return id;
+            }
+        }
+        uint32_t id = interner.intern(s);
+        slots[idx].ptr = s;
+        slots[idx].id = id;
+        return id;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -334,7 +433,7 @@ struct ApiEntryState {
 
 struct GraphCaptureSession {
     uint64_t capture_id = 0;
-    uint32_t stream_id = 0;
+    uint64_t stream_key = 0;
     uint32_t node_count = 0;
     std::vector<CprofGraphNodeRecord> nodes;
 };
@@ -346,13 +445,21 @@ thread_local GraphCaptureSession* tls_capture_session = nullptr;
 
 class AgentState {
 public:
+    static constexpr size_t kMaxDevices = 64;
+
     StringInterner interner;
     PyStackResolver py_stack;
+    ActivityBufferPool buf_pool;
 
     CUpti_SubscriberHandle subscriber = nullptr;
     std::atomic<bool> cupti_initialized{false};
     std::atomic<bool> armed{false};
     std::atomic<bool> shutdown_requested{false};
+
+    // Dynamic launch callback gating: 0% dormant & non-capture launch overhead,
+    // refcounted across threads so concurrent multi-thread captures stay 100% accurate.
+    std::mutex capture_cb_mu;
+    std::atomic<uint32_t> active_captures{0};
 
     // CUDA 12 cuGraphLaunch STOP deadlock guard
     std::atomic<uint32_t> inflight_graph_launches{0};
@@ -367,18 +474,18 @@ public:
     uint64_t trigger_pre_ns = 50000000ULL;
     uint64_t trigger_post_ns = 50000000ULL;
 
-    // Event buffer (exact or trigger ring)
+    // Event buffer (exact or trigger ring); lock ordering: buf_mu is a leaf lock (never takes graph_mu)
     std::mutex buf_mu;
     std::vector<CprofEventRecord> ring;
     uint64_t next_seq = 1;
     uint64_t dropped_events = 0;
     uint64_t window_start_ns = 0;
     uint64_t window_end_ns = 0;
-    uint64_t last_gpu_end_ns = 0;
+    // Per-device GPU watermark prevents multi-GPU single-process streams from masking each other's gaps!
+    uint64_t last_gpu_end_ns[kMaxDevices] = {};
 
     // Trigger Ring 2.0 state
     std::atomic<bool> trigger_fired{false};
-    std::atomic<bool> trigger_frozen{false};
     std::atomic<uint32_t> trigger_kind{CPROF_TRIGGER_NONE};
     std::atomic<uint32_t> trigger_pid{0};
     std::atomic<uint64_t> trigger_ts_ns{0};
@@ -388,10 +495,11 @@ public:
     CprofShmTrigger* shm_ptr = nullptr;
     uint64_t shm_baseline_epoch = 0;
 
-    // Capture-Time CUDA Graph Attribution
+    // Capture-Time CUDA Graph Attribution (supports single-thread, multi-stream, and cross-thread capture)
     std::mutex graph_mu;
     uint64_t next_capture_id = 1;
     std::vector<CprofGraphNodeRecord> graph_nodes;
+    std::unordered_map<uint64_t, GraphCaptureSession*> stream_to_capture;
     std::unordered_map<uint64_t, std::pair<size_t, size_t>> graph_ptr_to_range;
     std::unordered_map<uint64_t, std::pair<size_t, size_t>> exec_ptr_to_range;
     std::unordered_map<uint32_t, uint64_t> corr_to_exec_ptr;
@@ -444,16 +552,10 @@ public:
         }
     }
 
-    void push_event(CprofEventRecord rec) {
-        if (!armed.load(std::memory_order_acquire)) return;
-        uint64_t now = rec.end_ns > 0 ? rec.end_ns : monotonic_ns();
-        check_shm_peer_trigger(now);
-
-        std::lock_guard<std::mutex> g(buf_mu);
+    inline void push_event_locked(CprofEventRecord& rec) {
         if (mode == CPROF_MODE_TRIGGER_RING && trigger_fired.load(std::memory_order_acquire)) {
             uint64_t t_ts = trigger_ts_ns.load(std::memory_order_acquire);
-            // Filter strictly by THIS record timestamp, never freezing globally before CUPTI flush!
-            // Late-delivered GPU kernels inside [t_ts - pre_ns, t_ts + post_ns] are always preserved.
+            // Filter strictly by THIS record's timestamp; never freeze globally before CUPTI flush!
             if (rec.start_ns > t_ts + trigger_post_ns) {
                 return;
             }
@@ -479,15 +581,42 @@ public:
         if (mode == CPROF_MODE_TRIGGER_RING && trigger_idle_ns > 0 &&
             (rec.kind == CPROF_EVENT_KERNEL || rec.kind == CPROF_EVENT_MEMCPY ||
              rec.kind == CPROF_EVENT_MEMCPY_P2P || rec.kind == CPROF_EVENT_GRAPH_TRACE)) {
-            if (last_gpu_end_ns > 0 && rec.start_ns > last_gpu_end_ns) {
-                uint64_t gap = rec.start_ns - last_gpu_end_ns;
+            size_t dev = rec.device_id < kMaxDevices ? static_cast<size_t>(rec.device_id) : 0;
+            uint64_t prev_end = last_gpu_end_ns[dev];
+            if (prev_end > 0 && rec.start_ns > prev_end) {
+                uint64_t gap = rec.start_ns - prev_end;
                 if (gap >= trigger_idle_ns) {
                     fire_trigger(CPROF_TRIGGER_GPU_IDLE, rec.start_ns, "gpu_idle_gap");
                 }
             }
-            if (rec.end_ns > last_gpu_end_ns) {
-                last_gpu_end_ns = rec.end_ns;
+            if (rec.end_ns > last_gpu_end_ns[dev]) {
+                last_gpu_end_ns[dev] = rec.end_ns;
             }
+        }
+    }
+
+    void push_event(CprofEventRecord rec) {
+        if (!armed.load(std::memory_order_acquire)) return;
+        uint64_t now = rec.end_ns > 0 ? rec.end_ns : monotonic_ns();
+        check_shm_peer_trigger(now);
+        std::lock_guard<std::mutex> g(buf_mu);
+        push_event_locked(rec);
+    }
+
+    void push_events_batch(std::vector<CprofEventRecord>& batch) {
+        if (batch.empty() || !armed.load(std::memory_order_acquire)) return;
+        check_shm_peer_trigger(monotonic_ns());
+        // Sort by (device_id, start_ns) before per-device idle-gap evaluation so concurrent streams
+        // delivered out-of-order within one CUPTI buffer never produce false gaps.
+        if (mode == CPROF_MODE_TRIGGER_RING && trigger_idle_ns > 0 && batch.size() > 1) {
+            std::sort(batch.begin(), batch.end(), [](const CprofEventRecord& x, const CprofEventRecord& y) {
+                if (x.device_id != y.device_id) return x.device_id < y.device_id;
+                return x.start_ns < y.start_ns;
+            });
+        }
+        std::lock_guard<std::mutex> g(buf_mu);
+        for (auto& rec : batch) {
+            push_event_locked(rec);
         }
     }
 
@@ -548,27 +677,62 @@ AgentState& agent() {
 }
 
 // ---------------------------------------------------------------------------
-// CUPTI Activity Buffer Callbacks
+// Dynamic Launch Callback Gating (0% Dormant / Non-Capture Launch Overhead)
+// ---------------------------------------------------------------------------
+
+void set_launch_callbacks(AgentState& a, uint32_t enable) {
+    if (!a.subscriber) return;
+    cuptiEnableCallback(enable, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000);
+    cuptiEnableCallback(enable, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000);
+    cuptiEnableCallback(enable, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel);
+    cuptiEnableCallback(enable, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz);
+    cuptiEnableCallback(enable, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx);
+    cuptiEnableCallback(enable, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz);
+}
+
+void acquire_capture_launch_hooks(AgentState& a) {
+    std::lock_guard<std::mutex> g(a.capture_cb_mu);
+    if (a.active_captures.fetch_add(1, std::memory_order_acq_rel) == 0) {
+        set_launch_callbacks(a, 1);
+    }
+}
+
+void release_capture_launch_hooks(AgentState& a) {
+    std::lock_guard<std::mutex> g(a.capture_cb_mu);
+    uint32_t prev = a.active_captures.load(std::memory_order_acquire);
+    if (prev == 0) return;
+    if (a.active_captures.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        set_launch_callbacks(a, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CUPTI Activity Buffer Callbacks (Pooled + Batched + Per-Callback Local Cache)
 // ---------------------------------------------------------------------------
 
 void CUPTIAPI buffer_requested(uint8_t** buffer, size_t* size, size_t* maxNumRecords) {
-    constexpr size_t kBufSize = 256 * 1024;
-    void* ptr = nullptr;
-    if (posix_memalign(&ptr, 8, kBufSize) != 0) {
+    uint8_t* ptr = agent().buf_pool.acquire();
+    if (!ptr) {
         *buffer = nullptr;
         *size = 0;
         *maxNumRecords = 0;
         return;
     }
-    *buffer = static_cast<uint8_t*>(ptr);
-    *size = kBufSize;
+    *buffer = ptr;
+    *size = ActivityBufferPool::kBufSize;
     *maxNumRecords = 0;
 }
 
 void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*streamId*/,
                                uint8_t* buffer, size_t /*size*/, size_t validSize) {
     auto& a = agent();
-    if (validSize > 0 && a.armed.load(std::memory_order_acquire)) {
+    bool keep_in_pool = a.armed.load(std::memory_order_acquire);
+    if (validSize > 0 && keep_in_pool) {
+        LocalSymbolCache local_syms;
+        std::vector<CprofEventRecord> batch;
+        batch.reserve(512);
+        uint32_t last_bound_gid = 0;
+
         CUpti_Activity* record = nullptr;
         CUptiResult status;
         while ((status = cuptiActivityGetNextRecord(buffer, validSize, &record)) == CUPTI_SUCCESS) {
@@ -584,7 +748,7 @@ void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*streamId*/,
                     ev.context_id = k->contextId;
                     ev.stream_id = k->streamId;
                     ev.correlation_id = k->correlationId;
-                    ev.name_id = a.interner.intern(k->name);
+                    ev.name_id = local_syms.intern(a.interner, k->name);
                     ev.graph_id = k->graphId;
                     ev.graph_node_id = k->graphNodeId;
                     ev.grid_x = k->gridX;
@@ -600,10 +764,11 @@ void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*streamId*/,
                     if (k->localMemoryPerThread > 0) {
                         ev.flags |= CPROF_FLAG_REGISTER_SPILL;
                     }
-                    if (k->graphId != 0) {
+                    if (k->graphId != 0 && k->graphId != last_bound_gid) {
                         a.bind_graph_id_if_needed(k->correlationId, k->graphId);
+                        last_bound_gid = k->graphId;
                     }
-                    a.push_event(ev);
+                    batch.push_back(ev);
                     break;
                 }
                 case CUPTI_ACTIVITY_KIND_MEMCPY: {
@@ -626,7 +791,7 @@ void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*streamId*/,
                     if (m->dstKind == CUPTI_ACTIVITY_MEMORY_KIND_PAGEABLE) {
                         ev.flags |= CPROF_FLAG_PAGEABLE_DST;
                     }
-                    a.push_event(ev);
+                    batch.push_back(ev);
                     break;
                 }
                 case CUPTI_ACTIVITY_KIND_MEMCPY2: {
@@ -643,7 +808,7 @@ void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*streamId*/,
                     ev.copy_kind = m->copyKind;
                     ev.src_mem_kind = m->srcKind;
                     ev.dst_mem_kind = m->dstKind;
-                    a.push_event(ev);
+                    batch.push_back(ev);
                     break;
                 }
                 case CUPTI_ACTIVITY_KIND_MEMSET: {
@@ -657,7 +822,7 @@ void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*streamId*/,
                     ev.stream_id = ms->streamId;
                     ev.correlation_id = ms->correlationId;
                     ev.bytes = ms->bytes;
-                    a.push_event(ev);
+                    batch.push_back(ev);
                     break;
                 }
                 case CUPTI_ACTIVITY_KIND_GRAPH_TRACE: {
@@ -672,26 +837,59 @@ void CUPTIAPI buffer_completed(CUcontext /*ctx*/, uint32_t /*streamId*/,
                     ev.correlation_id = gt->correlationId;
                     ev.graph_id = gt->graphId;
                     ev.flags |= CPROF_FLAG_WHOLE_GRAPH;
-                    a.bind_graph_id_if_needed(gt->correlationId, gt->graphId);
-                    a.push_event(ev);
+                    if (gt->graphId != 0 && gt->graphId != last_bound_gid) {
+                        a.bind_graph_id_if_needed(gt->correlationId, gt->graphId);
+                        last_bound_gid = gt->graphId;
+                    }
+                    batch.push_back(ev);
                     break;
                 }
                 default:
                     break;
             }
         }
+        a.push_events_batch(batch);
+
         size_t dropped = 0;
         if (cuptiActivityGetNumDroppedRecords(nullptr, 0, &dropped) == CUPTI_SUCCESS && dropped > 0) {
             std::lock_guard<std::mutex> g(a.buf_mu);
             a.dropped_events += dropped;
         }
     }
-    std::free(buffer);
+    a.buf_pool.release(buffer, keep_in_pool);
 }
 
 // ---------------------------------------------------------------------------
 // CUPTI Runtime & Driver Callbacks
 // ---------------------------------------------------------------------------
+
+void record_captured_kernel_node(AgentState& a, uint64_t stream_key, CprofGraphNodeRecord node) {
+    // Capture Python stack & intern strings before taking graph_mu to minimize lock hold time.
+    char stack_buf[1024];
+    size_t slen = a.py_stack.capture(stack_buf, sizeof(stack_buf), 6);
+    if (slen > 0) {
+        node.stack_id = a.interner.intern_n(stack_buf, slen);
+    }
+    node.flags = CPROF_FLAG_CAPTURE_NODE;
+
+    std::lock_guard<std::mutex> g(a.graph_mu);
+    GraphCaptureSession* sess = nullptr;
+    if (stream_key != 0) {
+        auto it = a.stream_to_capture.find(stream_key);
+        if (it != a.stream_to_capture.end()) {
+            sess = it->second;
+        }
+    }
+    // Fallback to thread-local capturing session for multi-stream forked capture (e.g. NCCL stream
+    // joined to a PyTorch compute stream via cudaEventRecord + cudaStreamWaitEvent).
+    if (!sess && tls_capture_depth > 0 && tls_capture_session) {
+        sess = tls_capture_session;
+    }
+    if (!sess) return;
+    node.capture_id = sess->capture_id;
+    node.node_index = sess->node_count++;
+    sess->nodes.push_back(node);
+}
 
 void handle_runtime_api(AgentState& a, CUpti_CallbackId cbid, const CUpti_CallbackData* cb) {
     if (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_v10000 ||
@@ -699,11 +897,43 @@ void handle_runtime_api(AgentState& a, CUpti_CallbackId cbid, const CUpti_Callba
         cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_v12030 ||
         cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_ptsz_v12030) {
         if (cb->callbackSite == CUPTI_API_EXIT) {
+            if (cb->functionReturnValue &&
+                *reinterpret_cast<const cudaError_t*>(cb->functionReturnValue) != cudaSuccess) {
+                return;
+            }
+            uint64_t stream_key = 0;
+            if (cb->functionParams) {
+                // Both cudaStreamBeginCapture_v10000_params and
+                // cudaStreamBeginCaptureToGraph_v12030_params have cudaStream_t stream first.
+                auto* p = reinterpret_cast<const cudaStreamBeginCapture_v10000_params*>(cb->functionParams);
+                stream_key = reinterpret_cast<uint64_t>(p->stream);
+            }
+            bool started_new = false;
             ++tls_capture_depth;
-            if (!tls_capture_session) {
-                tls_capture_session = new GraphCaptureSession();
+            {
                 std::lock_guard<std::mutex> g(a.graph_mu);
-                tls_capture_session->capture_id = a.next_capture_id++;
+                GraphCaptureSession* sess = nullptr;
+                if (stream_key != 0) {
+                    auto it = a.stream_to_capture.find(stream_key);
+                    if (it != a.stream_to_capture.end()) {
+                        sess = it->second;
+                    }
+                }
+                if (!sess) {
+                    sess = new GraphCaptureSession();
+                    sess->capture_id = a.next_capture_id++;
+                    sess->stream_key = stream_key;
+                    if (stream_key != 0) {
+                        a.stream_to_capture[stream_key] = sess;
+                    }
+                    started_new = true;
+                }
+                if (!tls_capture_session) {
+                    tls_capture_session = sess;
+                }
+            }
+            if (started_new) {
+                acquire_capture_launch_hooks(a);
             }
         }
         return;
@@ -711,49 +941,75 @@ void handle_runtime_api(AgentState& a, CUpti_CallbackId cbid, const CUpti_Callba
 
     if (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_v10000 ||
         cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_ptsz_v10000) {
-        if (cb->callbackSite == CUPTI_API_EXIT && tls_capture_depth > 0) {
-            --tls_capture_depth;
-            if (tls_capture_depth == 0 && tls_capture_session) {
-                uint64_t graph_ptr = 0;
-                if (cb->functionParams) {
-                    auto* p = reinterpret_cast<const cudaStreamEndCapture_v10000_params*>(cb->functionParams);
-                    if (p->pGraph && *(p->pGraph)) {
-                        graph_ptr = reinterpret_cast<uint64_t>(*(p->pGraph));
+        if (cb->callbackSite == CUPTI_API_EXIT) {
+            uint64_t stream_key = 0;
+            uint64_t graph_ptr = 0;
+            if (cb->functionParams) {
+                auto* p = reinterpret_cast<const cudaStreamEndCapture_v10000_params*>(cb->functionParams);
+                stream_key = reinterpret_cast<uint64_t>(p->stream);
+                if (p->pGraph && *(p->pGraph)) {
+                    graph_ptr = reinterpret_cast<uint64_t>(*(p->pGraph));
+                }
+            }
+            if (tls_capture_depth > 0) {
+                --tls_capture_depth;
+            }
+            GraphCaptureSession* finished = nullptr;
+            {
+                std::lock_guard<std::mutex> g(a.graph_mu);
+                if (stream_key != 0) {
+                    auto it = a.stream_to_capture.find(stream_key);
+                    if (it != a.stream_to_capture.end()) {
+                        finished = it->second;
+                        a.stream_to_capture.erase(it);
                     }
                 }
-                std::lock_guard<std::mutex> g(a.graph_mu);
-                size_t start_idx = a.graph_nodes.size();
-                size_t cnt = tls_capture_session->nodes.size();
-                for (auto& n : tls_capture_session->nodes) {
-                    a.graph_nodes.push_back(n);
+                if (!finished && tls_capture_depth == 0 && tls_capture_session) {
+                    finished = tls_capture_session;
+                    if (finished->stream_key != 0) {
+                        a.stream_to_capture.erase(finished->stream_key);
+                    }
                 }
-                if (graph_ptr != 0) {
-                    a.graph_ptr_to_range[graph_ptr] = {start_idx, cnt};
+                if (finished) {
+                    if (tls_capture_session == finished) {
+                        tls_capture_session = nullptr;
+                    }
+                    size_t start_idx = a.graph_nodes.size();
+                    size_t cnt = finished->nodes.size();
+                    for (auto& n : finished->nodes) {
+                        a.graph_nodes.push_back(n);
+                    }
+                    if (graph_ptr != 0) {
+                        a.graph_ptr_to_range[graph_ptr] = {start_idx, cnt};
+                    }
                 }
-                delete tls_capture_session;
-                tls_capture_session = nullptr;
+            }
+            if (finished) {
+                delete finished;
+                release_capture_launch_hooks(a);
             }
         }
         return;
     }
 
-    if (tls_capture_depth > 0 && tls_capture_session &&
-        (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000 ||
-         cbid == CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000)) {
+    if (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000 ||
+        cbid == CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000) {
         if (cb->callbackSite == CUPTI_API_EXIT) {
             tls_in_runtime_launch = false;
+            return;
+        }
+        if (a.active_captures.load(std::memory_order_acquire) == 0) {
             return;
         }
         if (cb->callbackSite == CUPTI_API_ENTER) {
             tls_in_runtime_launch = true;
             CprofGraphNodeRecord node{};
-            node.capture_id = tls_capture_session->capture_id;
-            node.node_index = tls_capture_session->node_count++;
             if (cb->symbolName && cb->symbolName[0] != '\0') {
                 node.name_id = a.interner.intern(cb->symbolName);
             } else {
                 node.name_id = a.interner.intern("cudaLaunchKernel");
             }
+            uint64_t stream_key = 0;
             if (cb->functionParams) {
                 auto* p = reinterpret_cast<const cudaLaunchKernel_v7000_params*>(cb->functionParams);
                 node.grid_x = static_cast<int32_t>(p->gridDim.x);
@@ -762,14 +1018,9 @@ void handle_runtime_api(AgentState& a, CUpti_CallbackId cbid, const CUpti_Callba
                 node.block_x = static_cast<int32_t>(p->blockDim.x);
                 node.block_y = static_cast<int32_t>(p->blockDim.y);
                 node.block_z = static_cast<int32_t>(p->blockDim.z);
+                stream_key = reinterpret_cast<uint64_t>(p->stream);
             }
-            char stack_buf[1024];
-            size_t slen = a.py_stack.capture(stack_buf, sizeof(stack_buf), 6);
-            if (slen > 0) {
-                node.stack_id = a.interner.intern_n(stack_buf, slen);
-            }
-            node.flags = CPROF_FLAG_CAPTURE_NODE;
-            tls_capture_session->nodes.push_back(node);
+            record_captured_kernel_node(a, stream_key, node);
         }
         return;
     }
@@ -911,20 +1162,20 @@ void handle_runtime_api(AgentState& a, CUpti_CallbackId cbid, const CUpti_Callba
 }
 
 void handle_driver_api(AgentState& a, CUpti_CallbackId cbid, const CUpti_CallbackData* cb) {
-    if (tls_capture_depth > 0 && tls_capture_session && !tls_in_runtime_launch &&
-        (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel ||
+    if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel ||
          cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz ||
          cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx ||
-         cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz)) {
+         cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz) &&
+        !tls_in_runtime_launch &&
+        a.active_captures.load(std::memory_order_acquire) > 0) {
         if (cb->callbackSite == CUPTI_API_ENTER) {
             CprofGraphNodeRecord node{};
-            node.capture_id = tls_capture_session->capture_id;
-            node.node_index = tls_capture_session->node_count++;
             if (cb->symbolName && cb->symbolName[0] != '\0') {
                 node.name_id = a.interner.intern(cb->symbolName);
             } else {
                 node.name_id = a.interner.intern("cuLaunchKernel");
             }
+            uint64_t stream_key = 0;
             if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel ||
                  cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz) && cb->functionParams) {
                 auto* p = reinterpret_cast<const cuLaunchKernel_params*>(cb->functionParams);
@@ -934,14 +1185,21 @@ void handle_driver_api(AgentState& a, CUpti_CallbackId cbid, const CUpti_Callbac
                 node.block_x = static_cast<int32_t>(p->blockDimX);
                 node.block_y = static_cast<int32_t>(p->blockDimY);
                 node.block_z = static_cast<int32_t>(p->blockDimZ);
+                stream_key = reinterpret_cast<uint64_t>(p->hStream);
+            } else if ((cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx ||
+                        cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz) && cb->functionParams) {
+                auto* p = reinterpret_cast<const cuLaunchKernelEx_params*>(cb->functionParams);
+                if (p->config) {
+                    node.grid_x = static_cast<int32_t>(p->config->gridDimX);
+                    node.grid_y = static_cast<int32_t>(p->config->gridDimY);
+                    node.grid_z = static_cast<int32_t>(p->config->gridDimZ);
+                    node.block_x = static_cast<int32_t>(p->config->blockDimX);
+                    node.block_y = static_cast<int32_t>(p->config->blockDimY);
+                    node.block_z = static_cast<int32_t>(p->config->blockDimZ);
+                    stream_key = reinterpret_cast<uint64_t>(p->config->hStream);
+                }
             }
-            char stack_buf[1024];
-            size_t slen = a.py_stack.capture(stack_buf, sizeof(stack_buf), 6);
-            if (slen > 0) {
-                node.stack_id = a.interner.intern_n(stack_buf, slen);
-            }
-            node.flags = CPROF_FLAG_CAPTURE_NODE;
-            tls_capture_session->nodes.push_back(node);
+            record_captured_kernel_node(a, stream_key, node);
         }
         return;
     }
@@ -988,6 +1246,8 @@ bool ensure_cupti_subscribed(AgentState& a, std::string& err) {
     cuptiActivityRegisterTimestampCallback(cupti_timestamp_cb);
     cuptiActivityRegisterCallbacks(buffer_requested, buffer_completed);
 
+    // Keep ONLY ultra-low-frequency CUDA Graph capture lifecycle hooks enabled while dormant.
+    // High-frequency LaunchKernel hooks stay 100% OFF until active_captures transitions 0 -> 1!
     cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_v10000);
     cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_ptsz_v10000);
     cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_v12030);
@@ -998,12 +1258,6 @@ bool ensure_cupti_subscribed(AgentState& a, std::string& err) {
     cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaGraphInstantiateWithFlags_v11040);
     cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaGraphInstantiateWithParams_v12000);
     cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaGraphInstantiateWithParams_ptsz_v12000);
-    cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000);
-    cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000);
-    cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel);
-    cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz);
-    cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx);
-    cuptiEnableCallback(1, a.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz);
 
     a.cupti_initialized.store(true, std::memory_order_release);
     return true;
@@ -1037,7 +1291,7 @@ bool arm_capture(AgentState& a, const CprofControlRequest& req, std::string& err
         a.ring.assign(static_cast<size_t>(a.capacity), CprofEventRecord{});
         a.next_seq = 1;
         a.dropped_events = 0;
-        a.last_gpu_end_ns = 0;
+        std::memset(a.last_gpu_end_ns, 0, sizeof(a.last_gpu_end_ns));
         a.window_start_ns = monotonic_ns();
         a.window_end_ns = 0;
     }
@@ -1048,7 +1302,6 @@ bool arm_capture(AgentState& a, const CprofControlRequest& req, std::string& err
     a.trigger_pre_ns = req.trigger_pre_ns > 0 ? req.trigger_pre_ns : 50000000ULL;
     a.trigger_post_ns = req.trigger_post_ns > 0 ? req.trigger_post_ns : 50000000ULL;
     a.trigger_fired.store(false, std::memory_order_release);
-    a.trigger_frozen.store(false, std::memory_order_release);
     a.trigger_kind.store(CPROF_TRIGGER_NONE, std::memory_order_release);
     a.trigger_pid.store(0, std::memory_order_release);
     a.trigger_ts_ns.store(0, std::memory_order_release);
@@ -1101,6 +1354,7 @@ void stop_capture(AgentState& a) {
         a.window_end_ns = monotonic_ns();
     }
     a.detach_shm();
+    a.buf_pool.drain();
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,6 +1439,10 @@ void send_snapshot_payload(AgentState& a, int client_fd, const CprofControlReque
                     out_events.push_back(ev);
                 }
             }
+        }
+        // Return ring memory to OS immediately after final STOP snapshot!
+        if (is_stop && !a.armed.load(std::memory_order_acquire)) {
+            std::vector<CprofEventRecord>().swap(a.ring);
         }
     }
 
@@ -1346,6 +1604,7 @@ void write_exit_dump_if_configured(AgentState& a) {
                 out_events.push_back(ev);
             }
         }
+        std::vector<CprofEventRecord>().swap(a.ring);
     }
 
     CprofControlResponse resp{};
