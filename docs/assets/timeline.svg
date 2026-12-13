@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="308" viewBox="0 0 1160 308" role="img" aria-labelledby="title description">
+  <title id="title">cprof · Two GPU workers on a shared time axis</title>
+  <desc id="description">A simplified 12–36 ms window from a two-process capture. GPU 0 runs an NCCL AllReduce kernel for 15.25 ms while its host thread synchronizes. GPU 1 has a 15.45 ms gap in recorded activity. Short events are widened for visibility.</desc>
+  <rect width="1160" height="308" rx="16" fill="#10151c"/>
+  <path fill="#171e27" d="M0 62H1160V180H0Z"/>
+  <path stroke="#303a46" d="M0 62.5H1160M0 180.5H1160M160 50V288M320 50V288M480 50V288M640 50V288M800 50V288M960 50V288M1120 50V288"/>
+  <path stroke="#586779" d="M160 51v11m160-11v11m160-11v11m160-11v11m160-11v11m160-11v11m160-11v11"/>
+  <g font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" text-anchor="middle" font-size="18" fill="#afbdce">
+    <text x="160" y="37">12 ms</text><text x="320" y="37">16 ms</text>
+    <text x="480" y="37">20 ms</text><text x="640" y="37">24 ms</text>
+    <text x="800" y="37">28 ms</text><text x="960" y="37">32 ms</text>
+    <text x="1120" y="37">36 ms</text>
+  </g>
+  <path transform="translate(32 16) scale(1.2)" d="M3 11v5m5-10v15m5-18v14m5-8v13m5-12v5" stroke="#63e1bd" stroke-width="2.8" stroke-linecap="round"/>
+  <g font-family="Helvetica, Arial, sans-serif" font-size="23" fill="#f2f5f9" font-weight="bold">
+    <text x="32" y="108">GPU 0</text><text x="32" y="226">GPU 1</text>
+    <g font-size="19" font-weight="normal" fill="#b4c0cf">
+      <path fill="none" stroke="#647386" stroke-width="2" d="M38 126v18h15M38 244v18h15"/>
+      <text x="65" y="151">Host</text><text x="65" y="269">Host</text>
+    </g>
+  </g>
+  <g stroke-width="34" stroke="#b59aff">
+    <path d="M161 100h3M179 100h3M198 100h3M216 100h3M235 100h3M253 100h3M271 100h3M290 100h3M309 100h3M327 100h3M972 100h7M995 100h8M1018 100h8M1042 100h9M1066 100h4M1085 100h3M1104 100h3"/>
+    <path d="M161 218h3M180 218h3M198 218h3M217 218h3M235 218h3M253 218h3M272 218h3M290 218h3M309 218h3M327 218h3M953 218h3M976 218h3M1000 218h3M1024 218h3M1048 218h3M1067 218h3M1086 218h3M1104 218h3"/>
+  </g>
+  <g stroke-width="34" stroke="#63e1bd">
+    <path d="M177 100h2M196 100h2M214 100h2M233 100h2M251 100h2M269 100h2M288 100h2M307 100h2M325 100h2M344 100h2M970 100h2M993 100h2M1016 100h2M1040 100h2M1064 100h2M1083 100h2M1102 100h2"/>
+    <path d="M178 218h2M196 218h2M215 218h2M233 218h2M251 218h2M270 218h2M288 218h2M307 218h2M325 218h2M948 218h2M973 218h2M996 218h2M1020 218h2M1044 218h2M1065 218h2M1084 218h2M1102 218h2"/>
+  </g>
+  <g stroke="#f2b667" stroke-width="28">
+    <path d="M162 144h5M180 144h5M199 144h5M217 144h5M236 144h5M254 144h5M272 144h5M290 144h5M310 144h5M328 144h5M973 144h9M995 144h10M1019 144h10M1042 144h11M1067 144h6M1086 144h5M1104 144h5"/>
+    <path d="M162 262h5M181 262h5M199 262h5M217 262h5M236 262h5M254 262h5M272 262h5M291 262h5M310 262h5M328 262h5M955 262h4M979 262h4M1002 262h4M1026 262h4M1050 262h4M1068 262h5M1087 262h5M1105 262h5"/>
+  </g>
+  <rect x="346" y="83" width="610" height="34" rx="4" fill="#b59aff"/>
+  <rect x="346" y="130" width="610" height="28" rx="4" fill="#f2b667"/>
+  <path stroke="#63e1bd" stroke-width="2" d="M338 206v24m602-24v24M338 218h184m234 0h184"/>
+  <g font-family="'SFMono-Regular', Consolas, 'Liberation Mono', monospace" fill="#10151c" font-size="20" text-anchor="middle">
+    <text x="651" y="107">NCCL AllReduce · 15.25 ms</text>
+    <text x="651" y="151">cudaStreamSynchronize · 15.24 ms</text>
+    <text x="639" y="225" fill="#63e1bd" font-weight="bold">15.45 ms gap</text>
+  </g>
+</svg>
