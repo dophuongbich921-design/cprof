@@ -61,6 +61,12 @@ const TASK_CORO: usize = 136;
 const TASK_NAME: usize = 144;
 const GEN_GI_IFRAME: usize = 72;
 
+#[cfg(not(target_os = "linux"))]
+fn vm_read_with_errno(_: u32, _: usize, _: &mut [u8]) -> Result<(), i32> {
+    Err(libc::ENOSYS)
+}
+
+#[cfg(target_os = "linux")]
 fn vm_read_with_errno(pid: u32, remote_addr: usize, buf: &mut [u8]) -> Result<(), i32> {
     if remote_addr < 0x10000 || remote_addr >= 0x0000_8000_0000_0000 {
         return Err(libc::EFAULT);

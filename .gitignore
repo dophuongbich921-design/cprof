@@ -5,6 +5,9 @@
 *.cprof.db
 *.cprof.db-wal
 *.cprof.db-shm
+*.timeline.html
+*.trace.json
+*.pftrace
 __pycache__/
 *.pyc
 .pytest_cache/

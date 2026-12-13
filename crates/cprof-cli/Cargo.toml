@@ -17,6 +17,8 @@ cprof-diff = { path = "../cprof-diff" }
 cprof-protocol = { path = "../cprof-protocol" }
 cprof-store = { path = "../cprof-store" }
 libc.workspace = true
+prost = "0.14"
+regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

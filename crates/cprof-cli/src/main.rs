@@ -1,4 +1,5 @@
 mod mcp;
+mod timeline;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -191,6 +192,17 @@ enum Commands {
         /// Regex for classifying communication kernels
         #[arg(long, default_value = DEFAULT_COMM_REGEX)]
         comm_regex: String,
+    },
+
+    /// Write a self-contained, interactive multi-GPU HTML timeline
+    Timeline(timeline::Options),
+
+    /// Export a trace as Chrome Trace JSON or native Perfetto protobuf
+    Export {
+        #[command(flatten)]
+        options: timeline::Options,
+        #[arg(long, value_enum, default_value = "chrome")]
+        format: timeline::Format,
     },
 
     /// Statistical A/B diff between two .cprof.db traces (Delta Waterfall + Bootstrap CI + Mann-Whitney U)
@@ -1673,6 +1685,8 @@ fn main() -> Result<()> {
             let report = inspect_trace(&trace.display().to_string(), &opts)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::Timeline(options) => options.render(timeline::Format::Html)?,
+        Commands::Export { options, format } => options.render(format)?,
         Commands::Diff {
             before,
             after,

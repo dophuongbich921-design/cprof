@@ -11,7 +11,7 @@
   <a href="README_zh.md">简体中文</a>
 </p>
 
-cprof records CUDA events and Python stacks in one SQLite file (`.cprof.db`). Capture on **Linux**, then inspect GPU gaps, query events, or compare runs on another Linux machine without a GPU or CUDA installation.
+cprof records CUDA events and Python stacks in one SQLite file (`.cprof.db`). Capture on **Linux**, then explore the timeline, query events, or compare runs on **Linux or macOS** without a GPU or CUDA installation.
 
 ![Two GPU workers on one time axis. GPU 0 runs an NCCL AllReduce kernel while GPU 1 has a 15.45 ms gap in recorded activity.](docs/assets/timeline.svg)
 
@@ -90,8 +90,6 @@ The first report suggests a `next_command` for each entry in `top_anomalies`. Th
 Use a graph or capture ID from `graphs`. Triton source lookup depends on compiler cache metadata. For `asyncio` tasks and periodic Python stacks, add `--python-sample` **during capture**. Sync stacks are recorded separately at the CUDA call.
 
 ### Timeline and export
-
-> **In development:** macOS support and the `timeline` and `export` commands are not yet on `main`. The examples below require a build that lists both commands in `cprof --help`.
 
 ```bash
 cprof timeline before.cprof.db -o before.timeline.html

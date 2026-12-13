@@ -19,7 +19,7 @@ pub const FLAG_IMPLICIT_SYNC: u32 = 1 << 2;
 pub const FLAG_REGISTER_SPILL: u32 = 1 << 3;
 pub const FLAG_WHOLE_GRAPH: u32 = 1 << 5;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct StoredEvent {
     pub pid: u32,
     pub seq: u64,
@@ -683,13 +683,19 @@ impl TraceStore {
     }
 
     pub fn load_events(&self) -> Result<Vec<StoredEvent>> {
+        let mut events = Vec::new();
+        self.visit_events(|event| events.push(event))?;
+        Ok(events)
+    }
+
+    pub fn visit_events(&self, mut visit: impl FnMut(StoredEvent)) -> Result<()> {
         let mut stmt = self.conn.prepare(
             "SELECT pid, seq, kind, start_ns, end_ns, tid, device_id, context_id, stream_id,
                     correlation_id, name_id, stack_id, graph_id, graph_node_id, flags, bytes,
                     grid_x, grid_y, grid_z, block_x, block_y, block_z, registers_per_thread,
                     copy_kind, src_mem_kind, dst_mem_kind, static_shared_mem, dynamic_shared_mem,
                     local_mem_per_thread, api_cbid
-             FROM events ORDER BY start_ns ASC, seq ASC",
+             FROM events ORDER BY start_ns ASC, seq ASC, pid ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(StoredEvent {
@@ -721,11 +727,10 @@ impl TraceStore {
                 api_cbid: r.get::<_, i64>(29)? as u32,
             })
         })?;
-        let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            visit(row?);
         }
-        Ok(out)
+        Ok(())
     }
 
     pub fn load_graph_nodes(&self) -> Result<Vec<StoredGraphNode>> {

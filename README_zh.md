@@ -11,7 +11,7 @@
   <a href="README.md">English</a>
 </p>
 
-cprof 在 **Linux** 上采集 CUDA 事件和 Python 调用栈，写入一个 SQLite 文件（`.cprof.db`）。你可以把文件带到另一台 Linux 主机上排查 GPU 空档、查询事件、比较两次运行，无需 GPU 或 CUDA 环境。
+cprof 在 **Linux** 上采集 CUDA 事件和 Python 调用栈，写入一个 SQLite 文件（`.cprof.db`）。你可以在 **Linux 或 macOS** 上离线查看时间轴、查询事件、比较两次运行，无需 GPU 或 CUDA 环境。
 
 ![两个进程共用一条时间轴。GPU 0 正在执行 NCCL AllReduce，此时 GPU 1 有 15.45 毫秒没有记录到活动。](docs/assets/timeline.svg)
 
@@ -90,8 +90,6 @@ cprof inspect before.cprof.db --level l1 --gap 1 --budget-tokens 0
 `--graph` 的 ID 取自 `graphs` 中的 `graph_id` 或 `capture_id`。Triton 源码定位依赖可用的编译缓存元数据。要查看 `asyncio` 任务和周期采样的 Python 调用栈，需在**采集时**加上 `--python-sample`。同步调用栈在 CUDA 调用发生时单独记录。
 
 ### 时间轴与导出
-
-> **开发中**：macOS 支持以及 `timeline`、`export` 命令尚未合入 `main`。使用以下示例前，请先确认 `cprof --help` 中列出了这两条命令。
 
 ```bash
 cprof timeline before.cprof.db -o before.timeline.html
